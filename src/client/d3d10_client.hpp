@@ -1,0 +1,90 @@
+#pragma once
+
+#include <d3d10_1.h>
+#include <d3d11_4.h>
+#include <dxgiformat.h>
+#include <wrl/client.h>
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+
+#include "addon/frame_trigger.hpp"
+#include "bridge/keyed_relay.hpp"
+#include "bridge/motion_share_keep.hpp"
+#include "bridge/share_failure.hpp"
+#include "client/d3d11_client.hpp"
+#include "client/nr_link.hpp"
+#include "ipc/protocol.hpp"
+#include "nr/types.hpp"
+
+namespace calibra::client {
+class D3D10Client {
+ public:
+  static std::unique_ptr<D3D10Client> Create(ID3D10Device* device, Microsoft::WRL::ComPtr<ID3D11Device>* relay_created,
+                                             std::string* error);
+  // The keyed textures, then the D3D11 client, then the relay (its flush, then its proxy).
+  ~D3D10Client() = default;
+  D3D10Client(const D3D10Client&) = delete;
+  D3D10Client& operator=(const D3D10Client&) = delete;
+
+  [[nodiscard]] ipc::Transport Kind() const { return d3d11_->Kind(); }  // the relay's D3D11 client: FENCED, or KMT when it could not open the fences
+  [[nodiscard]] LUID Luid() const { return relay_->Luid(); }
+  ipc::Target Describe(ID3D10Resource* back_buffer, bool enabled, bool running);
+  // The FRAME reply's news, D3D11Client::Apply's: True when the transport changed (the relay device could not open the helper's fences:
+  // the caller DETACHes and ATTACHes afresh with Kind()). Then flushes the relay.
+  bool Apply(const ipc::Reply& reply, NrLink& link);
+  // One RUN: the back buffer (and `motion`, this frame's CALIBRA_MV, FENCED only) into the keyed textures, D3D11Client::Run
+  // on the relay's side, the keys back, and NR's result into `back_buffer` when it wrote. True when NR's result reached `back_buffer`.
+  bool Run(ID3D10Resource* back_buffer, ID3D10Resource* motion, addon::TriggerPoint point, NrLink& link);
+  [[nodiscard]] bool LastRunSent() const { return run_sent_; }  // the last Run put a RUN on the wire
+  // At the end of the effects: CALIBRA_MASK through a keyed mask into the D3D11 client's shared mask (FENCED only). A mask the helper could
+  // not share is not handed over again until NR is re-enabled.
+  MaskCopy CopyMask(ID3D10Resource* mask, NrLink& link);
+  void ReleaseMask();
+  void ReleaseAll();  // destroy_device, the helper gone
+  // VRAM this side made: the keyed textures (the helper's transport counts the shared ones) plus D3D11Client's own.
+  [[nodiscard]] uint64_t SharedBytes() const { return color_.bytes + mask_.bytes + motion_.bytes + d3d11_->SharedBytes(); }
+  [[nodiscard]] std::string Line() const;
+  [[nodiscard]] std::string_view Latch() const { return d3d11_->Latch(); }  // non-empty once the transport stopped for the session
+  // As D3D11Client::ClearLatch, the relay's latch too.
+  void ClearLatch() {
+    d3d11_->ClearLatch();
+    relay_->ClearLatch();
+  }
+
+ private:
+  D3D10Client() = default;
+
+  using Keyed = bridge::KeyedRelay::Keyed;
+  // Why a keyed texture could not be made.
+  struct RelayShareCause {
+    HRESULT result = S_OK;
+    bool helper = false;
+  };
+  // A keyed texture that could not be made: retried only for another size or format, or after a re-enable.
+  using ShareFailure = bridge::ShareFailureOf<RelayShareCause>;
+
+  [[nodiscard]] bool Stopped() const { return relay_->Stopped() || !d3d11_->Latch().empty(); }
+  // The one latch is the D3D11 client's: a key that did not come in the relay stops it (the helper latches and CPU-signals its fences),
+  // and its latch stops the relay's operations too. Called before the call that saw a latch returns.
+  void SyncLatches(NrLink& link);
+
+  // Declared first, so released last: the relay, then its proxy.
+  std::unique_ptr<bridge::KeyedRelay> relay_;
+  Microsoft::WRL::ComPtr<ID3D10Device> game_;  // the game's device, native
+  std::unique_ptr<D3D11Client> d3d11_;         // on the relay's native device
+  Keyed color_;
+  Keyed mask_;
+  Keyed motion_;
+  bridge::MotionShareKeep motion_keep_;  // the run of recordings without CALIBRA_MV while motion_ is held
+  std::optional<ShareFailure> color_failure_;
+  std::optional<ShareFailure> mask_failure_;
+  std::optional<ShareFailure> motion_failure_;
+  std::string problem_;  // this side's problem with the back buffer, logged once per change
+  bool run_sent_ = false;
+};
+
+}  // namespace calibra::client

@@ -1,0 +1,56 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <string_view>
+
+#include "addon/placement_kind.hpp"
+#include "nr/types.hpp"
+#include "ui/settings.hpp"
+
+namespace calibra::addon {
+// The three stages of the frame NR can run at, in chain order. A Session's stage index (nr::StageSlice::stage) is
+// static_cast<uint8_t>(Stage).
+enum class Stage : uint8_t {
+  BEFORE_UPSCALING,
+  AFTER_DLSS,
+  PRESENT,
+};
+inline constexpr size_t STAGE_COUNT = 3u;
+
+// The passes [first, first + count), 0-based, that run at `stage`.
+struct StageGroup {
+  Stage stage = Stage::PRESENT;
+  uint32_t first = 0u;
+  uint32_t count = 0u;
+};
+
+struct ChainPlan {
+  std::array<StageGroup, STAGE_COUNT> groups = {};  // in stage order; groups[0] holds pass 1
+  uint32_t group_count = 0u;                         // 0: no NR (pass 1 has no placement)
+  std::array<Stage, ui::MAX_PASSES> effective = {};  // where each pass runs; a pass past the pass count reads the last pass's stage
+  std::string note;  // the card's one line when a stored pick does not run as stored ("" otherwise)
+  [[nodiscard]] bool Split() const { return group_count > 1u; }
+};
+
+struct ChainFacts {
+  Placement pass1 = Placement::NONE;  // ChoosePlacement's result, unchanged (NONE: no NR, no plan)
+  uint32_t passes = 1u;               // min(PassCount, MAX_PASSES)
+  std::array<ui::PassStage, ui::MAX_PASSES - 1u> stored = {};  // Pass{n}Stage for passes 2..10
+  bool split_capable = false;  // the route can run more than one stage
+  // Per stage (Stage order), why it cannot run now; empty: it can. A DLSS pause is a wait, never a cause here.
+  std::array<std::string_view, STAGE_COUNT> cannot = {};
+};
+
+[[nodiscard]] constexpr bool SplitCapable(bool bridged, bool d3d11_dlss_stages, bool vulkan_native = false) {
+  return !bridged || d3d11_dlss_stages || vulkan_native;
+}
+
+[[nodiscard]] ChainPlan DecideChain(const ChainFacts& facts);
+
+// A split chain's groups in words, "passes 1-2 before upscaling (960x540), 3 after DLSS (1920x1080), 4 at Present (1920x1080)", each with its
+// stage's canvas from `canvas` (Stage order; an empty size is left out). Empty for a chain of one group. Details prefixes "Chain: ", the log "NR chain: ".
+[[nodiscard]] std::string FormatChainLine(const ChainPlan& plan, const std::array<nr::Size, STAGE_COUNT>& canvas);
+
+}  // namespace calibra::addon
