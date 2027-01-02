@@ -52,7 +52,11 @@ const PersonTable* ProcessPersonTable() noexcept {
   static const PersonTable* const table = [] {
     wchar_t path[32768];
     const DWORD size = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
-    return size < std::size(path) ? FindPersonTable({path, size}) : nullptr;
+    if (size == 0u || size >= std::size(path)) return static_cast<const PersonTable*>(nullptr);
+    return FindPersonTableWithDirCheck({path, size}, [](const std::wstring& dir) {
+      const DWORD attrs = GetFileAttributesW(dir.c_str());
+      return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u;
+    });
   }();
   return table;
 }

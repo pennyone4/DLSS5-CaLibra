@@ -21,12 +21,14 @@ struct CreateSnapshot {
   nr::Size output;        // OutWidth × OutHeight: the output region's size
   int perf_quality = -1;  // PerfQualityValue; -1 when not set
   int flags = 0;          // DLSS.Feature.Create.Flags
+  bool use_hw_depth = false;  // DLSS.Use.HW.Depth == 1 at CreateFeature
 
   [[nodiscard]] bool IsHdr() const { return (flags & NVSDK_NGX_DLSS_Feature_Flags_IsHDR) != 0; }
   [[nodiscard]] bool MvLowRes() const { return (flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes) != 0; }
   [[nodiscard]] bool MvJittered() const { return (flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered) != 0; }
   [[nodiscard]] bool DepthInverted() const { return (flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0; }
   [[nodiscard]] bool AutoExposure() const { return (flags & NVSDK_NGX_DLSS_Feature_Flags_AutoExposure) != 0; }
+  [[nodiscard]] bool UseHwDepth() const { return use_hw_depth; }
 };
 
 [[nodiscard]] CreateSnapshot ReadCreateSnapshot(const NVSDK_NGX_Parameter& parameters);

@@ -71,9 +71,30 @@ PipelineResult AfterDlssSource::Run(DlssFrameHost& host, const ngx_hooks::DlssFr
   if (!pipeline_.SupportsUavTarget(frame.output->GetDesc().Format)) return {.reason = nr::SkipReason::UNSUPPORTED_FORMAT};
   // Exact pass-through: nothing is recorded, so the Output stays bit-identical.
   if (config.controls.intensity <= 0.f) return {.reason = nr::SkipReason::INTENSITY_ZERO};
-  const GameFrame game = ReadGameFrame(frame, frame.output, region, (reset_hint || reset_was_owed), config);
+  GameFrame game = ReadGameFrame(frame, frame.output, region, (reset_hint || reset_was_owed), config);
   const PipelineResult result = RecordOnGameList(host, timeline_, config.restore, [&] {
-    return pipeline_.RecordUav(list, game.target, game.inputs, config.controls, config.layout, config.part);
+    bool cloned_ok = false;
+    if (config.rr_depth_clone.has_value()) {
+      PersonDepthCloneParams clone_params = *config.rr_depth_clone;
+      clone_params.mark = timeline_.MarkNow();
+      if (ID3D12Resource* const cloned = pipeline_.RecordRrDepthClone(list, clone_params)) {
+        const D3D12_RESOURCE_DESC cdesc = cloned->GetDesc();
+        game.target.depth = {
+            .resource = cloned,
+            .region = {0u, 0u, static_cast<uint32_t>(cdesc.Width), cdesc.Height},
+            .jitter_x = frame.jitter_x,
+            .jitter_y = frame.jitter_y,
+            .inverted = true,
+        };
+        cloned_ok = true;
+      }
+    }
+    PipelineResult rec = pipeline_.RecordUav(list, game.target, game.inputs, config.controls, config.layout, config.part);
+    if (cloned_ok) {
+      rec.recorded = true;
+      rec.rr_depth_cloned = true;
+    }
+    return rec;
   });
   if (result.nr_applied) {
     reset_owed_ = false;

@@ -7,6 +7,43 @@
 #include <string_view>
 
 namespace calibra::ui::copy {
+namespace person {
+struct RuntimeNotice {
+  const char* why;
+  const char* lead;
+  const char* note;
+};
+
+inline constexpr char NOTICE_TITLE[] = "人物画质暂不可用";
+inline constexpr char NO_DEPTH[] = "当前画面无法读取深度图";
+inline constexpr char BUILD_FAILED[] = "人物识别初始化失败";
+inline constexpr RuntimeNotice RAY_RECONSTRUCTION{
+    "关闭光线重建后即可使用",
+    "当前开启了光线重建，画面不含角色编号",
+    "关闭游戏内光线重建后，人物画质会自动恢复，下方皮肤结构仍可调",
+};
+inline constexpr RuntimeNotice MISSING_STENCIL{
+    "当前画面不含角色编号",
+    "当前画面深度不含角色编号",
+    "如使用了第三方超分工具，关闭后再试，下方皮肤结构仍可调",
+};
+inline constexpr RuntimeNotice UNREADABLE_DEPTH{
+    NO_DEPTH, NO_DEPTH, "请检查超分插件设置，恢复后人物画质会自动可用",
+};
+inline constexpr RuntimeNotice FAILED{
+    BUILD_FAILED, BUILD_FAILED, "请点上方关闭再重新开启，或重启游戏后重试",
+};
+inline constexpr char IDLE_RR_ACTION[] = "关闭游戏内光线重建后，即可开始点选适配";
+inline constexpr char IDLE_RR_NOTE[] = "或者直接调下面的皮肤结构";
+inline constexpr char IDLE_MISSING_STENCIL[] = "当前画面不含角色编号，暂不支持点选";
+inline constexpr char IDLE_UNREADABLE_DEPTH[] = "当前画面无法读取深度图，暂不支持点选";
+inline constexpr char IDLE_DEPTH_ACTION[] = "如使用了第三方超分工具，关闭后再试";
+inline constexpr char IDLE_DEPTH_NOTE[] = "也可以直接调下面的皮肤结构";
+inline constexpr char PICK_TIP_RR[] = "光线重建下无角色编号，关闭后再试";
+inline constexpr char PICK_TIP_MISSING_STENCIL[] = "当前画面无角色编号，选不了";
+
+}  // namespace person
+
 inline constexpr size_t TAB_COUNT = 7u;
 inline constexpr size_t VERTICAL_TAB_COUNT = 6u;
 
@@ -356,14 +393,14 @@ inline constexpr std::string_view STYLE_C_ADAPT_WHY_STABILIZE = "这档目前等
 inline constexpr std::string_view CLARITY_VULKAN_UNSUPPORTED_TIP = "原生 Vulkan 暂不支持";
 inline constexpr std::string_view CLARITY_PRE_SR_UNSUPPORTED_TIP = "超分前不支持，介入阶段选超分后或更晚即可使用";
 
-inline constexpr std::array<OptionTip, 2> LATER_LAYER_TIER_OPT_TIPS{{
+inline constexpr std::array<OptionTip, 3> LATER_LAYER_TIER_OPT_TIPS{{
     {"完整 100%", "后续层与首层同尺寸计算", "默认，画质基准"},
+    {"均衡 75%", "后续层两边各按四分之三计算，细节由上一层补足", "每个后续层耗时约省四分之一"},
     {"性能 50%", "后续层两边各减半计算，细节由上一层补足", "首层分辨率较高时，每个后续层耗时约省一半"},
 }};
 inline constexpr std::string_view LATER_LAYER_TIER_VULKAN_TIP = "原生 Vulkan 暂不支持";
 inline constexpr std::string_view LATER_LAYER_TIER_NO_MOTION_TIP = "运动矢量已关闭，复位管线路由页可恢复";
 inline constexpr std::string_view LATER_LAYER_TIER_DIFF_STAGE_TIP = "与首层同一介入阶段时生效";
-inline constexpr std::string_view LATER_LAYER_TIER_PERSON_TIP = "人物画质开启时不生效，关掉后恢复所选档位";
 
 // Choice option label arrays for all remaining CHOICE controls (matching settings_schema.cpp order).
 inline constexpr std::array<std::string_view, 3> STYLE_CHOICES{"风格 A", "风格 B", "风格 C"};
@@ -464,6 +501,8 @@ inline constexpr std::string_view ALERT_SAFETY_LOCK_TEXT = "安全保护已暂�
 inline constexpr std::string_view ALERT_SAFETY_LOCK_ACTION = "解除锁存（重启生效）";
 inline constexpr std::string_view ALERT_MISSING_RUNTIME_TEXT = "未找到运行时：请将 nvngx_dlssnr.dll 放入插件旁 CaLibra 目录后重启";
 inline constexpr std::string_view ALERT_COPY_RUNTIME_TEXT = "请将游戏目录中的 nvngx_dlssnr.dll 复制到插件旁 CaLibra 目录后重启";
+inline constexpr std::string_view ALERT_BAD_RUNTIME_TEXT = "运行库文件不对或已损坏，请更换正确的 nvngx_dlssnr.dll 后重启";
+inline constexpr std::string_view ALERT_DEP_RUNTIME_TEXT = "运行库缺少配套文件，请补齐依赖或更换 nvngx_dlssnr.dll 后重启";
 inline constexpr std::string_view ALERT_CONNECTION_LOST_TEXT = "神经渲染连接已中断";
 inline constexpr std::string_view ALERT_RETRY_ACTION = "立即重试";
 inline constexpr std::string_view ALERT_BEFORE_FG_MOTION_TEXT = "插帧前运动矢量冲突：当前光流在插帧后生成，请指定替代矢量";

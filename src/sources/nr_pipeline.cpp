@@ -96,7 +96,8 @@ uint64_t NrPipeline::HeldBytes() const {
             + (set.exposure.state ? METER_STATE_STORAGE_BYTES : 0u) + set.faces.bytes + set.layer.bytes + set.adapt.bytes;
   }
   const uint64_t person_bytes = (person_mask_ ? person_mask_->HeldBytes() : 0u) +
-                                (person_pick_ ? person_pick_->HeldBytes() : 0u);
+                                (person_pick_ ? person_pick_->HeldBytes() : 0u) +
+                                (person_depth_clone_ ? person_depth_clone_->HeldBytes() : 0u);
   return sets + copies + launchpad + ring + mask_.bytes + person_bytes;
 }
 
@@ -106,6 +107,8 @@ bool NrPipeline::SupportsUavTarget(DXGI_FORMAT format) const {
 }
 
 void NrPipeline::ReleaseIntermediates() {
+  observed_person_depth_ = PersonDepthState::UNKNOWN;
+  person_mask_requested_ = false;
   RetireSetsFrom(0u);
   RetireMotionCopies();
   RetireLaunchpadMotion();
@@ -117,6 +120,22 @@ void NrPipeline::ReleaseIntermediates() {
   if (person_pick_) {
     person_pick_->Retire();
     person_pick_.reset();
+  }
+  if (person_depth_clone_) {
+    person_depth_clone_->Retire();
+  }
+}
+
+ID3D12Resource* NrPipeline::RecordRrDepthClone(ID3D12GraphicsCommandList* list, const PersonDepthCloneParams& params) {
+  if (!person_depth_clone_) {
+    person_depth_clone_ = std::make_unique<PersonDepthClone>(device_.Get(), timeline_);
+  }
+  return person_depth_clone_->Record(list, params);
+}
+
+void NrPipeline::RetireRrDepthClone() {
+  if (person_depth_clone_) {
+    person_depth_clone_->Retire();
   }
 }
 
@@ -292,6 +311,31 @@ bool NrPipeline::EnsureLayerSurfaces(nr::Size size) {
   return true;
 }
 
+bool NrPipeline::EnsureLayerMask() {
+  auto& layer = set_->layer;
+  if (layer.control_mask) return true;
+  if (force_layer_mask_alloc_fail_) return false;
+  const auto started = std::chrono::steady_clock::now();
+  layer.control_mask = CreateTexture(layer.size, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, COMPUTE_READ, L"CaLibra layer control mask");
+  if (!layer.control_mask) return false;
+  layer.bytes += layer.size.Pixels() * MODEL_BYTES_PER_PIXEL;
+  const double elapsed_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+  nr::Logf(nr::LogLevel::INFO, "LaterLayerScale: allocated control mask {}x{} in {:.2f} ms",
+           layer.size.width, layer.size.height, elapsed_ms);
+  return true;
+}
+
+void NrPipeline::RetireLayerMask() {
+  auto& layer = set_->layer;
+  layer.bytes -= layer.size.Pixels() * MODEL_BYTES_PER_PIXEL;
+  if (!timeline_.IsComplete(layer.last_use)) {
+    timeline_.ReleaseAfter(layer.last_use, [retired = std::move(layer.control_mask)] {});
+  }
+  layer.control_mask.Reset();
+}
+
 bool NrPipeline::EnsureLayerHistory(uint32_t layer_index) {
   if (layer_index >= LATER_PASSES) return false;
   auto& hist = set_->layer.history[layer_index];
@@ -334,7 +378,6 @@ nr::LayerEvalTarget NrPipeline::BeginLayer(ID3D12GraphicsCommandList* list, uint
   };
   if (index == 0u || index > LATER_PASSES) return fallback("layer index out of range");
   const uint32_t layer_index = index - 1u;
-  if (inputs.control_mask.resource != nullptr) return fallback("control_mask present");
   if (inputs.backbuffer.resource != nullptr) return fallback("backbuffer present");
   if (inputs.ui.resource != nullptr) return fallback("ui present");
   if (inputs.ui_alpha.resource != nullptr) return fallback("ui_alpha present");
@@ -344,6 +387,21 @@ nr::LayerEvalTarget NrPipeline::BeginLayer(ID3D12GraphicsCommandList* list, uint
   const nr::Size canvas = set_->intermediates.plan.sizes.canvas;
   const nr::Size target = LaterLayerSize(canvas, config_.later_layer_tier);
   if (target == canvas) return fallback("canvas below tier shrink threshold");
+
+  ID3D12Resource* const canvas_mask = inputs.control_mask.resource;
+  if (canvas_mask != nullptr) {
+    const auto desc = canvas_mask->GetDesc();
+    const auto rect = inputs.control_mask.rect;
+    const bool whole_rect = rect.x == 0u && rect.y == 0u &&
+                            ((rect.width == 0u && rect.height == 0u) ||
+                             (rect.width == canvas.width && rect.height == canvas.height));
+    if (!whole_rect || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.Width != canvas.width || desc.Height != canvas.height || desc.DepthOrArraySize != 1u
+        || desc.SampleDesc.Count != 1u || desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT
+        || (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0u) {
+      return fallback("control_mask unreadable");
+    }
+  }
 
   if (inputs.motion.resource == nullptr) return fallback("motion resource missing");
   const D3D12_RESOURCE_DESC motion_desc = inputs.motion.resource->GetDesc();
@@ -355,6 +413,7 @@ nr::LayerEvalTarget NrPipeline::BeginLayer(ID3D12GraphicsCommandList* list, uint
   }
   if (!EnsureLayerScale()) return fallback("LayerScale initialization failed");
   if (!EnsureLayerSurfaces(target)) return fallback("layer surface allocation failed");
+  if (canvas_mask && !EnsureLayerMask()) return fallback("layer control mask allocation failed");
   if (!EnsureLayerHistory(layer_index)) return fallback("layer history allocation failed");
 
   set_->layer_fallback_reason.clear();
@@ -365,12 +424,12 @@ nr::LayerEvalTarget NrPipeline::BeginLayer(ID3D12GraphicsCommandList* list, uint
     set_->layer_logged_size = target;
     const double setup_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin_started).count();
-    nr::Logf(nr::LogLevel::INFO, "LaterLayerTier {}: canvas {}x{} -> layer {}x{}{} (setup {:.2f} ms)",
+    nr::Logf(nr::LogLevel::INFO, "LaterLayerTier {}: canvas {}x{} -> layer {}x{}{} (control mask: {}, setup {:.2f} ms)",
              config_.later_layer_tier, canvas.width, canvas.height, target.width, target.height,
              (config_.later_layer_tier == LATER_LAYER_TIER_75 && !IsTestedLaterLayerCanvas(canvas)
                   ? " (untested canvas)"
                   : ""),
-             setup_ms);
+             canvas_mask != nullptr, setup_ms);
   }
 
   set_->layer.last_use = slot_marks_[resolve_slot_];
@@ -412,10 +471,24 @@ nr::LayerEvalTarget NrPipeline::BeginLayer(ID3D12GraphicsCommandList* list, uint
     layer_motion_ready_ = true;
   }
 
+  nr::BoundResource control_mask;
+  if (canvas_mask != nullptr) {
+    ID3D12Resource* const layer_mask = set_->layer.control_mask.Get();
+    if (!layer_mask_ready_) {
+      Transition(list, layer_mask, COMPUTE_READ, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      const bool mask_ok = layer_scale_->RecordMask(list, resolve_slot_, canvas_mask, layer_mask, target);
+      Transition(list, layer_mask, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, COMPUTE_READ);
+      if (!mask_ok) return fallback("control mask dispatch failed");
+      layer_mask_ready_ = true;
+      ++layer_mask_dispatches_;
+    }
+    control_mask = {.resource = layer_mask, .rect = {0u, 0u, target.width, target.height}};
+  }
   return {
       .color = layer_in,
       .output = set_->layer.output.Get(),
       .motion = {.resource = layer_motion, .rect = {.x = 0u, .y = 0u, .width = target.width, .height = target.height}},
+      .control_mask = control_mask,
       .motion_scale_x = 1.f,
       .motion_scale_y = 1.f,
       .size = target,
@@ -1649,6 +1722,7 @@ nr::EvaluateResult NrPipeline::Evaluate(ID3D12GraphicsCommandList* list, uint32_
   inputs.resolver = this;
   resolve_slot_ = slot;
   layer_motion_ready_ = false;
+  layer_mask_ready_ = false;
   layer_failed_this_frame_ = false;
   const bool want_layer_scale =
       (config_.later_layer_tier != LATER_LAYER_TIER_FULL && slice.first == 0u && slice.count > 1u);
@@ -1658,6 +1732,9 @@ nr::EvaluateResult NrPipeline::Evaluate(ID3D12GraphicsCommandList* list, uint32_
       set_->layer_fallback_reason.clear();
       set_->layer_logged_tier = 0u;
     }
+  }
+  if (set_->layer.control_mask && config_.person_mask == 0u && inputs.control_mask.resource == nullptr) {
+    RetireLayerMask();
   }
   inputs.later_layer_scale = want_layer_scale;
   faces_ran_ = false;
@@ -1929,6 +2006,9 @@ PipelineResult NrPipeline::RecordPresent(ID3D12GraphicsCommandList* list, const 
 PipelineResult NrPipeline::RecordUav(ID3D12GraphicsCommandList* list, const UavTarget& target,
                                      const nr::FrameInputs& inputs, const nr::Controls& controls, const WorkLayout& layout,
                                      const ChainPart& part) {
+  if (part.native_after_dlss) {
+    observed_person_depth_ = ObservePersonDepth(target.depth.resource, target.depth.region);
+  }
   if (session_.State() != nr::SessionState::ACTIVE) return {.reason = nr::SkipReason::INACTIVE};
   if (list == nullptr || target.resource == nullptr || part.set >= STAGE_SETS) return {.reason = nr::SkipReason::INVALID_INPUT};
   set_ = &sets_[part.set];
@@ -2011,11 +2091,19 @@ PipelineResult NrPipeline::RecordUav(ID3D12GraphicsCommandList* list, const UavT
   }
   ID3D12Resource* person_control_mask = nullptr;
   nr::FrameInputs eval_inputs = inputs;
-  const PersonTable* const proc_table = ProcessPersonTable();
+  const PersonTable* const active_proc_table =
+      person_table_override_for_test_ ? person_table_override_for_test_ : ProcessPersonTable();
+  const PersonTable* const proc_table = config_.person_mask != 0u && config_.person_table ? active_proc_table : nullptr;
   const PersonSourceKind person_source =
       ResolvePersonSource(proc_table, config_.person_table, config_.person_ids, config_.person_pick.active);
   const bool run_person_mask = (config_.person_mask != 0u) &&
                                (person_source != PersonSourceKind::NONE || force_legacy_person_for_test_);
+  if (part.native_after_dlss) {
+    if (run_person_mask && !person_mask_requested_ && person_mask_) person_mask_->ResetFailedBuild();
+    person_mask_requested_ = run_person_mask;
+    person_mask_core_only_ = person_source == PersonSourceKind::USER_IDS ||
+                             (person_source == PersonSourceKind::TABLE && config_.person_mask == 2u);
+  }
   if (!run_person_mask) {
     person_blocked_by_faces_logged_ = false;
     if (person_mask_) {
@@ -2159,7 +2247,7 @@ PipelineResult NrPipeline::RecordUav(ID3D12GraphicsCommandList* list, const UavT
     if (!person_mask_) {
       person_mask_ = std::make_unique<PersonMask>(device_.Get(), timeline_);
     }
-    if (person_mask_->EnsureReady()) {
+    if (person_mask_->EnsureReady({}, {}, true)) {
       const PersonCaptureCopyResult cap = person_mask_->RecordCaptureCopy(
           list, slot, target.depth.resource, target.depth.region, slot_marks_[slot]);
       ID3D12Resource* const mask_r8 = (person_control_mask != nullptr) ? person_mask_->MaskR8Tex() : nullptr;

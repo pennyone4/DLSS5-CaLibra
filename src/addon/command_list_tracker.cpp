@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "addon/calibra_catch.hpp"
+#include "addon/rr_observer.hpp"
 
 namespace calibra::addon {
 namespace {
@@ -100,14 +101,8 @@ void OnPushDescriptors(api::command_list* cmd_list, api::shader_stage stages, ap
   CALIBRA_CATCH("push_descriptors", )
 }
 
-void OnExecuteSecondaryCommandList(api::command_list* cmd_list, api::command_list* /*secondary*/) {
-  if (!g_tracking.load(std::memory_order_relaxed)) return;
-  try {
-    if (ListState* const state = FindListState(cmd_list)) {
-      state->shadow.OnExecuteBundle();
-    }
-  }
-  CALIBRA_CATCH("execute_secondary_command_list", )
+void OnExecuteSecondaryCommandList(api::command_list* cmd_list, api::command_list* secondary) {
+  HandleExecuteSecondaryCommandList(cmd_list, secondary);
 }
 
 // Replay heaps, root signature, pipeline, tables and constants through ReShade; restore root descriptors natively.
@@ -148,14 +143,23 @@ void CreateListState(api::command_list* list) {
   state->list = list;
   state->device = list->get_device();
   state->shadow.OnReset(TrackingEpoch());  // a new list is open and empty
-  NativeOf(list)->SetPrivateData(LIST_STATE_GUID, sizeof(state), &state);
+  ID3D12GraphicsCommandList* const native = NativeOf(list);
+  native->SetPrivateData(LIST_STATE_GUID, sizeof(state), &state);
+  if (RrObserver::IsArmed()) {
+    auto* const native_dev = reinterpret_cast<ID3D12Device*>(state->device->get_native());
+    static_cast<void>(RrObserver::Instance().OnInitCommandList(native_dev, native, native->GetType()));
+  }
 }
 
 std::vector<uint64_t> DestroyListState(api::command_list* list) {
   ListState* const state = FindListState(list);
   if (state == nullptr) return {};
   std::vector<uint64_t> tokens = std::move(state->tokens);
-  NativeOf(list)->SetPrivateData(LIST_STATE_GUID, 0u, nullptr);
+  ID3D12GraphicsCommandList* const native = NativeOf(list);
+  if (RrObserver::IsArmed()) {
+    RrObserver::Instance().OnDestroyCommandList(native);
+  }
+  native->SetPrivateData(LIST_STATE_GUID, 0u, nullptr);
   list->destroy_private_data<ListState>();
   return tokens;
 }
@@ -234,6 +238,19 @@ void RegisterTrackingEvents() {
   reshade::register_event<reshade::addon_event::push_constants>(OnPushConstants);
   reshade::register_event<reshade::addon_event::push_descriptors>(OnPushDescriptors);
   reshade::register_event<reshade::addon_event::execute_secondary_command_list>(OnExecuteSecondaryCommandList);
+}
+
+void HandleExecuteSecondaryCommandList(api::command_list* cmd_list, api::command_list* /*secondary*/) {
+  if (RrObserver::IsObserving() && cmd_list != nullptr && cmd_list->get_device()->get_api() == api::device_api::d3d12) {
+    RrObserver::Instance().OnExecuteBundle(NativeOf(cmd_list));
+  }
+  if (!g_tracking.load(std::memory_order_relaxed)) return;
+  try {
+    if (ListState* const state = FindListState(cmd_list)) {
+      state->shadow.OnExecuteBundle();
+    }
+  }
+  CALIBRA_CATCH("execute_secondary_command_list", )
 }
 
 ID3D12GraphicsCommandList* ReshadeDlssFrameHost::NativeList() {

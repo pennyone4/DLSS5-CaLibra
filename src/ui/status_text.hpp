@@ -293,6 +293,7 @@ enum class CardButton : uint8_t {
 struct StatusCard {
   CardStage stage = CardStage::SWITCH;
   bool working = false;
+  nr::RuntimeLoadProblem runtime_problem = nr::RuntimeLoadProblem::NONE;
   std::string title;
   std::string reason;
   std::string before_fg_note;

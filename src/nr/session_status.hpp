@@ -22,6 +22,14 @@ enum class SessionState : uint8_t {
   FAILED,
 };
 
+enum class RuntimeLoadProblem : uint8_t {
+  NONE = 0u,
+  INVALID_FILE = 1u,        // wrong/corrupt/32-bit DLL or missing required NGX exports/import slot
+  MISSING_DEPENDENCY = 2u,  // LoadLibraryW failed due to missing companion DLL or entry point (126/127)
+  NOT_FOUND = 3u,           // snippet file missing at load time
+  ALREADY_MAPPED = 4u,      // same file already mapped by another component
+};
+
 // Split chain: the stages of the frame a pass can run at (Before upscaling, After DLSS, Present), at most one group each.
 inline constexpr uint8_t SESSION_STAGES = 3u;
 
@@ -51,6 +59,8 @@ struct SessionStatus {
   // While FAILED with AutoRetry on and attempts left, the time to the next automatic retry.
   std::optional<std::chrono::milliseconds> retry_in;
   bool retries_exhausted = false;  // FAILED after the last automatic retry: waiting for a change or Retry now
+  RuntimeLoadProblem load_problem = RuntimeLoadProblem::NONE;
+  uint32_t load_os_error = 0u;  // Win32 GetLastError() for LoadLibraryW failures; 0 otherwise
   // The latest failure was NR's feature creation (EnsureFeatures; `message` has NGX's result), until a load succeeds again. Native Vulkan NR at
   // Present falls back to the Direct3D 12 route on it.
   bool create_failed = false;

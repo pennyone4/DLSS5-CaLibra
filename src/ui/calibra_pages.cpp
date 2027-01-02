@@ -1750,11 +1750,11 @@ bool DrawPassLaterRightRows(const PageRenderContext& ctx, uint32_t pass_idx, boo
   }
 
   const vertical::LaterLayerTierDisplay tier_disp =
-      vertical::ComputeLaterLayerTierDisplay(ctx.view, *ctx.settings, pass_idx, read_only,
-                                             ctx.state->person_pick.active);
-  const std::array<std::string_view, 2> tier_opts{
+      vertical::ComputeLaterLayerTierDisplay(ctx.view, *ctx.settings, pass_idx, read_only);
+  const std::array tier_opts{
       copy::LATER_LAYER_TIER_OPT_TIPS[0].label,
       copy::LATER_LAYER_TIER_OPT_TIPS[1].label,
+      copy::LATER_LAYER_TIER_OPT_TIPS[2].label,
   };
   bool tier_reset = false;
   if (const int c = DrawSegRow(ctx, "LaterLayerTier", tier_opts, tier_disp.shown_ui_index,
@@ -1922,6 +1922,7 @@ bool DrawFaceCols(const PageRenderContext& ctx, bool read_only) {
   const bool picking = ctx.state->person_pick.active;
   const vertical::PersonAdaptUiState ui_state = vertical::ResolvePersonAdaptUiState(ctx.view, active, picking);
   const auto unavailable = vertical::PersonUnavailable(ctx.view, active, picking);
+  const auto* depth_notice = vertical::PersonDepthNotice(ctx.view);
   const bool on = vertical::PersonActive(ctx.view, active, picking);
   const bool disabled = read_only || !on;
   const std::string_view why = read_only ? "对比原厂默认模式下为只读预览" :
@@ -1990,9 +1991,21 @@ bool DrawFaceCols(const PageRenderContext& ctx, bool read_only) {
   if (ui_state == vertical::PersonAdaptUiState::Idle) {
     DrawVerticalCard(ctx, "##face_adapt", vertical::MakeStableControlId(2u, 0u, "face_adapt"), "适配本游戏（试验功能）",
                      vertical::CARD_ROUNDING, 16.f, 13.f, [&] {
-      draw_adapt_line("先在画面里标出人物，才能单独调人物画质", 13.f, pal.ink);
-      draw_adapt_line("用鼠标点一下主角和路人，每款游戏只用配一次", 13.f, pal.ink2);
-      draw_adapt_line("写实类游戏通常用不了，直接调下面的皮肤结构", 12.f, pal.ink3);
+      if (depth_notice == &copy::person::RAY_RECONSTRUCTION) {
+        draw_adapt_line(depth_notice->lead, 13.f, pal.ink);
+        draw_adapt_line(copy::person::IDLE_RR_ACTION, 13.f, pal.ink2);
+        draw_adapt_line(copy::person::IDLE_RR_NOTE, 12.f, pal.ink3);
+      } else if (depth_notice != nullptr) {
+        draw_adapt_line(depth_notice == &copy::person::MISSING_STENCIL
+                            ? copy::person::IDLE_MISSING_STENCIL : copy::person::IDLE_UNREADABLE_DEPTH,
+                        13.f, pal.ink);
+        draw_adapt_line(copy::person::IDLE_DEPTH_ACTION, 13.f, pal.ink2);
+        draw_adapt_line(copy::person::IDLE_DEPTH_NOTE, 12.f, pal.ink3);
+      } else {
+        draw_adapt_line("先在画面里标出人物，才能单独调人物画质", 13.f, pal.ink);
+        draw_adapt_line("用鼠标点一下主角和路人，每款游戏只用配一次", 13.f, pal.ink2);
+        draw_adapt_line("写实类游戏通常用不了，直接调下面的皮肤结构", 12.f, pal.ink3);
+      }
       const r24::FontScope fb(12.f);
       const char* lbl = "开始适配";
       const float pad_x = std::round(12.f * sc);
@@ -2001,17 +2014,35 @@ bool DrawFaceCols(const PageRenderContext& ctx, bool read_only) {
       const float avail = ImGui::GetContentRegionAvail().x;
       const ImVec2 row_pos = ImGui::GetCursorScreenPos();
       ImGui::SetCursorScreenPos({row_pos.x + std::max(0.f, avail - bw), row_pos.y});
+      const bool start_disabled = read_only || depth_notice != nullptr;
       const r24::WidgetResult btn = r24::CapsuleButton(
           {.id = "##face_adapt_start", .label = lbl, .width = bw, .height = bh,
            .rounding = std::round(10.f * sc), .font_px = 12.f, .pad_x = pad_x,
-           .active = !read_only, .disabled = read_only, .primary_cta = !read_only},
+           .active = !start_disabled, .disabled = start_disabled, .primary_cta = !start_disabled},
           pal);
-      if (btn.changed && !read_only) {
+      if (btn.changed && !start_disabled) {
         sources::BeginPersonPick(&ctx.state->person_pick, {}, false);
+      }
+      if (btn.hovered && depth_notice != nullptr) {
+        QueueKeyTooltip(ctx, "PersonMask", true, why, {}, btn.rect_min, btn.rect_max);
       }
     });
     draw_skin_card();
     return changed;
+  }
+
+  if (ui_state == vertical::PersonAdaptUiState::FixedTable || ui_state == vertical::PersonAdaptUiState::UserDone) {
+    const auto* notice = depth_notice;
+    if (notice == nullptr && ctx.view.person_build_status == sources::PersonBuildStatus::FAILED) {
+      notice = &copy::person::FAILED;
+    }
+    if (notice != nullptr) {
+      DrawVerticalCard(ctx, "##face_notice", vertical::MakeStableControlId(2u, 0u, "face_notice"),
+                       copy::person::NOTICE_TITLE, vertical::CARD_ROUNDING, 16.f, 13.f, [&] {
+        draw_adapt_line(notice->lead, 13.f, pal.ink);
+        draw_adapt_line(notice->note, 12.f, pal.ink3);
+      });
+    }
   }
 
   if (ui_state == vertical::PersonAdaptUiState::Picking) {
@@ -2134,16 +2165,17 @@ bool DrawFaceCols(const PageRenderContext& ctx, bool read_only) {
            .rounding = std::round(9.f * sc), .font_px = 12.f, .pad_x = pad_x, .disabled = read_only},
           pal);
       ImGui::SetCursorScreenPos({again_x, by});
+      const bool again_disabled = read_only || depth_notice != nullptr;
       const r24::WidgetResult again_btn = r24::CapsuleButton(
           {.id = "##face_adapt_again", .label = again_lbl, .width = again_w, .height = bh,
-           .rounding = std::round(9.f * sc), .font_px = 12.f, .pad_x = pad_x, .disabled = read_only},
+           .rounding = std::round(9.f * sc), .font_px = 12.f, .pad_x = pad_x, .disabled = again_disabled},
           pal);
       ImGui::SetCursorScreenPos({row_pos.x, row_pos.y + row_h});
       ImGui::Dummy({avail, 0.f});
       const ImVec2 row_max{row_pos.x + avail, row_pos.y + row_h};
       if (clear_btn.changed && !read_only) {
         changed |= vertical::ClearPersonAdapt(&s);
-      } else if (again_btn.changed && !read_only) {
+      } else if (again_btn.changed && !again_disabled) {
         sources::BeginPersonPick(&ctx.state->person_pick, sources::ParsePersonIds(s.person_ids), true);
       }
       if (clear_btn.hovered) {
@@ -2758,9 +2790,21 @@ AlertSummary EvaluateActiveAlert(const OverlayView& view, const Settings& settin
   if (view.card.stage == CardStage::RUNTIME) {
     out.present = true;
     out.kind = "runtime";
-    const bool copy_from_game = (view.card.title.find("not found") == std::string_view::npos);
-    out.text = std::string(copy_from_game ? copy::ALERT_COPY_RUNTIME_TEXT : copy::ALERT_MISSING_RUNTIME_TEXT);
-    out.signature = HashAlertSignature(out.kind, out.text, copy_from_game ? 2u : 1u);
+    size_t variant = 1u;
+    if (view.card.runtime_problem == nr::RuntimeLoadProblem::INVALID_FILE) {
+      out.text = std::string(copy::ALERT_BAD_RUNTIME_TEXT);
+      variant = 3u;
+    } else if (view.card.runtime_problem == nr::RuntimeLoadProblem::MISSING_DEPENDENCY) {
+      out.text = std::string(copy::ALERT_DEP_RUNTIME_TEXT);
+      variant = 4u;
+    } else {
+      const bool copy_from_game = (view.card.runtime_problem == nr::RuntimeLoadProblem::ALREADY_MAPPED) ||
+                                  (view.card.runtime_problem == nr::RuntimeLoadProblem::NONE &&
+                                   view.card.title.find("not found") == std::string_view::npos);
+      out.text = std::string(copy_from_game ? copy::ALERT_COPY_RUNTIME_TEXT : copy::ALERT_MISSING_RUNTIME_TEXT);
+      variant = copy_from_game ? 2u : 1u;
+    }
+    out.signature = HashAlertSignature(out.kind, out.text, variant);
     return out;
   }
 
@@ -3009,8 +3053,9 @@ bool DrawTabHeaderControls(uint32_t tab_index, const PageRenderContext& ctx, flo
     const float lbl_x = std::round(sw_x - gap_before_sw - ksz.x);
     ImGui::GetWindowDrawList()->AddText(r24::SnapPos(lbl_x, r24::ComputeOpticalTextCenterY(row_y, row_h, ksz.y, person_lbl)),
                                         Col(TextSecondary()), person_lbl);
-    bool person_val = active.person_mask != 0u && unavail.empty();
-    const bool person_dis = read_only || !unavail.empty();
+    const bool retry_switch = active.person_mask != 0u && unavail == copy::person::FAILED.why;
+    const bool person_dis = read_only || (!unavail.empty() && !retry_switch);
+    bool person_val = active.person_mask != 0u && (unavail.empty() || retry_switch);
     ImGui::SetCursorScreenPos(r24::SnapPos(sw_x, row_y + (row_h - sw_h) * 0.5f));
     const r24::WidgetResult sw = r24::SwitchPill("##hdr_person", &person_val, false, pal, person_dis);
     if (sw.changed && !person_dis) {
@@ -3342,7 +3387,8 @@ void DrawConfirmationModals(const PageRenderContext& ctx, bool* settings_changed
       } else {
         const bool popup_open = (ctx.combo_popup != nullptr && ctx.combo_popup->open);
         r24::DrawPersonPickOverlay(ctx.state, r24::PaletteFor(ctx.settings->ui_palette),
-                                   ctx.surface_min, ctx.surface_max, popup_open);
+                                   ctx.surface_min, ctx.surface_max, popup_open, ctx.view.person_depth_state,
+                                   ctx.view.ray_reconstruction_active);
       }
     }
     return;

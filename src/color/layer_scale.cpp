@@ -6,6 +6,7 @@
 #include "color/shader_constants.hpp"
 #include "layer_compose_cs.h"
 #include "layer_down_cs.h"
+#include "layer_mask_cs.h"
 #include "layer_moments_cs.h"
 #include "layer_solve_cs.h"
 #include "layer_steady_cs.h"
@@ -24,10 +25,11 @@ constexpr uint32_t TABLE_SIZE = SHADER_RESOURCES + UNORDERED_ACCESSES;
 constexpr uint32_t MOTION_TABLE = 0u * TABLE_SIZE;
 constexpr uint32_t MOMENTS_TABLE = 1u * TABLE_SIZE;
 constexpr uint32_t SOLVE_TABLE = 2u * TABLE_SIZE;
-constexpr uint32_t DOWN_TABLES_BASE = 3u * TABLE_SIZE;
-constexpr uint32_t STEADY_TABLES_BASE = (3u + LayerScale::MAX_LATER_LAYERS) * TABLE_SIZE;
-constexpr uint32_t COMPOSE_TABLES_BASE = (3u + 2u * LayerScale::MAX_LATER_LAYERS) * TABLE_SIZE;
-constexpr uint32_t DESCRIPTORS_PER_SLOT = (3u + 3u * LayerScale::MAX_LATER_LAYERS) * TABLE_SIZE;
+constexpr uint32_t MASK_TABLE = 3u * TABLE_SIZE;
+constexpr uint32_t DOWN_TABLES_BASE = 4u * TABLE_SIZE;
+constexpr uint32_t STEADY_TABLES_BASE = (4u + LayerScale::MAX_LATER_LAYERS) * TABLE_SIZE;
+constexpr uint32_t COMPOSE_TABLES_BASE = (4u + 2u * LayerScale::MAX_LATER_LAYERS) * TABLE_SIZE;
+constexpr uint32_t DESCRIPTORS_PER_SLOT = (4u + 3u * LayerScale::MAX_LATER_LAYERS) * TABLE_SIZE;
 
 struct LayerScaleConstants {
   uint32_t w = 0u;
@@ -161,6 +163,28 @@ bool LayerScale::RecordDownscale(ID3D12GraphicsCommandList* list, uint32_t slot,
   WriteTable(base, {{pass.source}, {pass.prev_input}}, {{pass.target}, {pass.prev_change, DXGI_FORMAT_R16_FLOAT}});
   const LayerScaleConstants constants = {.w = pass.target_size.width, .h = pass.target_size.height};
   DispatchCompute(list, down_pipeline_.Get(), shader::Bytes(constants), base, pass.target_size.width, pass.target_size.height);
+  return true;
+}
+
+bool LayerScale::RecordMask(ID3D12GraphicsCommandList* list, uint32_t slot, ID3D12Resource* source,
+                            ID3D12Resource* target, nr::Size size) {
+  if (!SlotInRange(slot, "RecordMask")) return false;
+  if (!mask_pipeline_) {
+    const D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {
+        .pRootSignature = root_signature_.Get(),
+        .CS = {.pShaderBytecode = g_layer_mask_cs, .BytecodeLength = sizeof(g_layer_mask_cs)},
+    };
+    const HRESULT result = device_->CreateComputePipelineState(&desc, IID_PPV_ARGS(&mask_pipeline_));
+    if (FAILED(result)) {
+      nr::Logf(nr::LogLevel::ERR, "LayerScale CreateComputePipelineState (mask) failed: {:#010x}",
+               static_cast<uint32_t>(result));
+      return false;
+    }
+  }
+  const uint32_t base = slot * DESCRIPTORS_PER_SLOT + MASK_TABLE;
+  WriteTable(base, {{source}}, {{target}});
+  const std::array constants{size.width, size.height};
+  DispatchCompute(list, mask_pipeline_.Get(), shader::Bytes(constants), base, size.width, size.height);
   return true;
 }
 

@@ -6,6 +6,9 @@
 
 #include "addon/dred.hpp"
 #include "nr/log.hpp"
+#include "sources/person_depth_clone.hpp"
+#include "sources/person_mask.hpp"
+#include "sources/person_pick.hpp"
 #include "text/nr_messages.hpp"
 
 namespace calibra::addon {
@@ -191,6 +194,19 @@ TriggerPoint DeviceContext::BeginFrame(ID3D12CommandQueue* queue, const FrameSet
 
   ApplySessionOptions(*session_, settings, chain_, settings_generation_);
   UpdateSession(now);
+  if (rr_panel_override_ || rr_observing_) {
+    const bool is_wuwa_rr = (!bridged_ && ActivePersonTable() != nullptr &&
+                             dlss_seen_ && main_feature_ == NVSDK_NGX_Feature_RayReconstruction);
+    const bool person_wanted =
+        ((settings_.look.person_mask != 0u && !settings_.look.keep_faces.enabled) || settings_.look.person_pick.active);
+    const bool still_observing =
+        is_wuwa_rr && placement_.placement != Placement::PRESENT &&
+        GroupAt(chain_, Stage::AFTER_DLSS).has_value() && !dlss_idle_ &&
+        session_->State() == nr::SessionState::ACTIVE && settings_.controls.intensity > 0.f && person_wanted;
+    if (!still_observing) {
+      SyncRrNonObserving(is_wuwa_rr, nullptr);
+    }
+  }
 
   if (present_group && present_encoding) {
     const float diffuse_white_nits = (settings.diffuse_white_nits > 0.f ? settings.diffuse_white_nits
@@ -340,9 +356,73 @@ void DeviceContext::NoteDlssFeature(uint64_t serial) {
   dlss_feature_serial_ = serial;
 }
 
+const sources::PersonTable* DeviceContext::ActivePersonTable() const noexcept {
+  return person_table_override_for_test_ ? person_table_override_for_test_ : sources::ProcessPersonTable();
+}
+
+void DeviceContext::SetRrObserving(bool observing) {
+  if (observing == rr_observing_) return;
+  rr_observing_ = observing;
+  if (RrObserver::IsArmed()) {
+    RrObserver::Instance().SetObserving(observing);
+  }
+  if (!observing && present_source_) {
+    present_source_->Pipeline().RetireRrDepthClone();
+  }
+}
+
+void DeviceContext::SyncRrNonObserving(bool is_wuwa_rr, ID3D12GraphicsCommandList* native_list) {
+  SetRrObserving(false);
+  if (native_list != nullptr && RrObserver::IsObserving()) {
+    RrObserver::Instance().ConsumeDiscard(native_list, device_.Get());
+  }
+  rr_panel_override_ = is_wuwa_rr;
+  rr_panel_state_ = sources::PersonDepthState::UNKNOWN;
+  rr_consecutive_failures_ = 0u;
+}
+
+void DeviceContext::LogRrPersistentFailure(const RrProofResult& proof, bool depth_invalid, bool clone_failed,
+                                           ID3D12Resource* rr_depth, nr::Rect depth_region, nr::Size render_size) {
+  const std::string p0 = proof.plane0_known ? FormatD3D12ResourceStates(proof.plane0_state) : "unknown";
+  const std::string p1 = proof.plane1_known ? FormatD3D12ResourceStates(proof.plane1_state) : "unknown";
+  if (!proof.ok) {
+    const size_t idx = static_cast<size_t>(proof.reason);
+    if (idx < rr_reject_logged_.size() && !rr_reject_logged_[idx]) {
+      rr_reject_logged_[idx] = true;
+      nr::Logf(nr::LogLevel::INFO,
+               "RR person depth clone unavailable (reason={}, plane0={}, plane1={}, format_size_matches={}, dsv_candidates={})",
+               RrRejectReasonName(proof.reason), p0, p1, proof.matching_format_size_count, proof.dsv_candidate_count);
+    }
+    return;
+  }
+  if (depth_invalid) {
+    if (!rr_depth_invalid_logged_) {
+      rr_depth_invalid_logged_ = true;
+      const uint32_t fmt = (rr_depth != nullptr ? static_cast<uint32_t>(rr_depth->GetDesc().Format) : 0u);
+      const uint64_t dw = (rr_depth != nullptr ? rr_depth->GetDesc().Width : 0u);
+      const uint32_t dh = (rr_depth != nullptr ? rr_depth->GetDesc().Height : 0u);
+      nr::Logf(nr::LogLevel::INFO,
+               "RR person depth clone unavailable (reason=invalid_rr_depth, fmt={}, depth={}x{}, region=({},{},{}x{}), render={}x{}, plane0={}, plane1={}, format_size_matches={}, dsv_candidates={})",
+               fmt, dw, dh, depth_region.x, depth_region.y, depth_region.width, depth_region.height,
+               render_size.width, render_size.height, p0, p1, proof.matching_format_size_count,
+               proof.dsv_candidate_count);
+    }
+    return;
+  }
+  if (clone_failed && !rr_clone_failed_logged_) {
+    rr_clone_failed_logged_ = true;
+    nr::Logf(nr::LogLevel::INFO,
+             "RR person depth clone unavailable (reason=clone_record_failed, plane0={}, plane1={}, format_size_matches={}, dsv_candidates={})",
+             p0, p1, proof.matching_format_size_count, proof.dsv_candidate_count);
+  }
+}
+
 sources::PipelineResult DeviceContext::OnDlssEvaluate(const ngx_hooks::DlssFrame& frame, sources::DlssFrameHost& host,
                                                       std::chrono::steady_clock::time_point now) {
+  const sources::PersonTable* const table = ActivePersonTable();
+  const bool is_wuwa_rr = (!bridged_ && table != nullptr && frame.feature == NVSDK_NGX_Feature_RayReconstruction);
   if (!NoteMainEvaluate(frame, now)) {
+    SyncRrNonObserving(false, host.NativeList());
     before_reset_.reset();
     return {.reason = nr::SkipReason::DEVICE_REMOVED};
   }
@@ -372,6 +452,7 @@ sources::PipelineResult DeviceContext::OnDlssEvaluate(const ngx_hooks::DlssFrame
     return copied;
   };
   if (placement_.placement == Placement::PRESENT) {
+    SyncRrNonObserving(is_wuwa_rr, host.NativeList());
     if (settings_.source != ui::PlacementSource::PRESENT) return {.reason = nr::SkipReason::NOT_AFTER_DLSS};
     return copy_motion();
   }
@@ -383,6 +464,7 @@ sources::PipelineResult DeviceContext::OnDlssEvaluate(const ngx_hooks::DlssFrame
   const std::optional<uint32_t> group = GroupAt(chain_, Stage::AFTER_DLSS);
   if (!group || dlss_idle_) {
     descriptors_busy_since_.reset();
+    SyncRrNonObserving(is_wuwa_rr, host.NativeList());
     return motion_copy;  // Before upscaling already ran in BeforeDlssEvaluate
   }
   const nr::Rect region = sources::ResolveOutputRegion(frame);
@@ -396,6 +478,7 @@ sources::PipelineResult DeviceContext::OnDlssEvaluate(const ngx_hooks::DlssFrame
       status_.NoteSkip(nr::SkipReason::NONE, RecordingStatus::Reset::APPLIED_AND_REASON);  // NR is off: nothing to explain, and the list's state is not tracked
     }
     descriptors_busy_since_.reset();
+    SyncRrNonObserving(is_wuwa_rr, host.NativeList());
     return {.reason = nr::SkipReason::NR_OFF};
   }
   if (*group > 0u && !session_->SliceRuns(slices_[*group])) {
@@ -403,6 +486,7 @@ sources::PipelineResult DeviceContext::OnDlssEvaluate(const ngx_hooks::DlssFrame
     after_dlss_->OweReset();
     stages_[static_cast<size_t>(Stage::AFTER_DLSS)].nr_applied = false;
     stages_[static_cast<size_t>(Stage::AFTER_DLSS)].skip_reason = SliceSkipReason(settings_, slices_[*group]);
+    SyncRrNonObserving(is_wuwa_rr, host.NativeList());
     return {.reason = SliceSkipReason(settings_, slices_[*group])};
   }
   return RecordAfterDlss(frame, host, layout, now, *group, before_reset);
@@ -424,7 +508,86 @@ sources::PipelineResult DeviceContext::RecordAfterDlss(const ngx_hooks::DlssFram
   }
   sources::AfterDlssConfig config = DlssConfig(layout, group);
   config.part = sources::AfterDlssPart(config.part, bridged_, &dropped_tokens_, settings_generation_);
+
+  const sources::PersonTable* const table = ActivePersonTable();
+  const bool is_wuwa_rr = (!bridged_ && table != nullptr && frame.feature == NVSDK_NGX_Feature_RayReconstruction);
+  const bool person_wanted =
+      ((settings_.look.person_mask != 0u && !settings_.look.keep_faces.enabled) || settings_.look.person_pick.active);
+  const bool want_observe = is_wuwa_rr && settings_.controls.intensity > 0.f && person_wanted;
+  // Unarmed (ReShade could not be pinned), nothing can ever be read: every frame counts as a miss, so the panel says so
+  // instead of waiting for good.
+  const bool armed = RrObserver::IsArmed();
+
+  RrProofResult rr_proof{};
+  rr_proof.reason = RrRejectReason::DISABLED;
+  bool rr_depth_invalid = false;
+  bool rr_attempted_clone = false;
+  if (want_observe) {
+    rr_panel_override_ = true;
+    if (!rr_observing_) {
+      rr_panel_state_ = sources::PersonDepthState::UNKNOWN;
+      rr_consecutive_failures_ = 0u;
+      SetRrObserving(true);
+      if (armed) static_cast<void>(RrObserver::Instance().EnsureHooksForList(host.NativeList()));
+    }
+  } else {
+    SyncRrNonObserving(is_wuwa_rr, host.NativeList());
+  }
+  if (want_observe && armed) {
+    const RrProofRequest req{
+        .native_device = device_.Get(),
+        .native_list = host.NativeList(),
+        .rr_depth = frame.depth,
+        .depth_region = frame.depth_region,
+        .render_size = frame.render,
+        .main_handle = frame.handle,
+        .dlss_depth_inverted = frame.snapshot.DepthInverted(),
+        .consume = true,
+    };
+    rr_proof = RrObserver::Instance().EvaluateAndConsume(req);
+    if (rr_proof.ok) {
+      if (sources::PersonDepthClone::SupportsDepth(frame.depth, frame.depth_region, frame.render)) {
+        config.rr_depth_clone = sources::PersonDepthCloneParams{
+            .rr_depth = frame.depth,
+            .depth_region = frame.depth_region,
+            .render_size = frame.render,
+            .stencil_source = rr_proof.candidate,
+            .stencil_state = rr_proof.plane1_state,
+            .use_hw_depth = frame.snapshot.UseHwDepth(),
+            .depth_inverted = frame.snapshot.DepthInverted(),
+            .near_cm = table->near_cm,
+            .suppress_barriers = &RrObserver::SuppressOwnBarriers,
+        };
+        rr_attempted_clone = true;
+      } else {
+        rr_depth_invalid = true;
+      }
+    }
+  }
+
   const sources::PipelineResult result = after_dlss_->Run(host, frame, reset, config);
+
+  if (want_observe) {
+    if (result.rr_depth_cloned) {
+      rr_consecutive_failures_ = 0u;
+      rr_panel_state_ = sources::PersonDepthState::HAS_STENCIL;
+      if (!rr_first_success_logged_) {
+        rr_first_success_logged_ = true;
+        nr::Logf(nr::LogLevel::INFO,
+                 "RR person depth clone active: {} ({}x{}), stencil_state={}, DLSS.Use.HW.Depth={}",
+                 rr_proof.candidate_desc, rr_proof.width, rr_proof.height,
+                 FormatD3D12ResourceStates(rr_proof.plane1_state),
+                 frame.snapshot.UseHwDepth() ? 1 : 0);
+      }
+    } else {
+      ++rr_consecutive_failures_;
+      if (rr_consecutive_failures_ >= RR_FAIL_THRESHOLD) {
+        rr_panel_state_ = sources::PersonDepthState::NO_STENCIL;
+        LogRrPersistentFailure(rr_proof, rr_depth_invalid, rr_attempted_clone && !result.rr_depth_cloned,
+                               frame.depth, frame.depth_region, frame.render);
+      }
+    }
+  }
   if (result.recorded) {
     last_game_list_recording_ = now;
     last_dlss_token_ = result.token;  // marked if the chain splits before its work is done
@@ -898,6 +1061,10 @@ void DeviceContext::Teardown() {
   if (torn_down_) return;
   torn_down_ = true;
   frame_ready_ = false;
+  SetRrObserving(false);
+  rr_panel_override_ = false;
+  rr_panel_state_ = sources::PersonDepthState::UNKNOWN;
+  rr_consecutive_failures_ = 0u;
   // A removal first observed at teardown must decide the latch before abandoning. Once device_lost_ is set, the original decision is kept;
   // recomputing against teardown's later time could miss the recording window.
   if (!device_lost_) {

@@ -534,6 +534,40 @@ StatusCard BuildStatusCard(const CardFacts& facts) {
   if (!facts.held.empty()) return card(CardStage::PLACEMENT, "Waiting for the game's DLSS", facts.held, {}, CardButton::NONE);
   const nr::SessionStatus& session = facts.session;
   if (session.state == nr::SessionState::FAILED) {
+    if (session.load_problem != nr::RuntimeLoadProblem::NONE) {
+      StatusCard runtime_card;
+      switch (session.load_problem) {
+        case nr::RuntimeLoadProblem::INVALID_FILE: {
+          const std::string detail = (session.load_os_error != 0u)
+              ? std::format("当前 nvngx_dlssnr.dll 文件格式不对或已损坏（系统错误 {}），已停止自动重试。请更换 64 位原版文件放入插件旁 CaLibra 目录后重启。",
+                            session.load_os_error)
+              : std::string("当前 nvngx_dlssnr.dll 不是可用的神经渲染运行库（缺少必需接口），已停止自动重试。请更换 64 位原版文件放入插件旁 CaLibra 目录后重启。");
+          runtime_card = card(CardStage::RUNTIME, "The NR runtime file is invalid or damaged", detail, {}, CardButton::NONE);
+          break;
+        }
+        case nr::RuntimeLoadProblem::MISSING_DEPENDENCY: {
+          const std::string detail = (session.load_os_error != 0u)
+              ? std::format("加载 nvngx_dlssnr.dll 失败：缺少配套文件或版本不匹配（系统错误 {}），已停止自动重试。请补齐配套文件或更换完整运行库放入 CaLibra 目录后重启。",
+                            session.load_os_error)
+              : std::string("加载 nvngx_dlssnr.dll 失败：缺少配套文件或版本不匹配，已停止自动重试。请补齐配套文件或更换完整运行库放入 CaLibra 目录后重启。");
+          runtime_card = card(CardStage::RUNTIME, "The NR runtime is missing dependencies", detail, {}, CardButton::NONE);
+          break;
+        }
+        case nr::RuntimeLoadProblem::NOT_FOUND:
+          runtime_card = card(CardStage::RUNTIME, "The NR runtime was not found", session.message,
+                              {std::format("Copy nvngx_dlssnr.dll into the CaLibra folder next to {}.", facts.addon_file)},
+                              CardButton::NONE);
+          break;
+        case nr::RuntimeLoadProblem::ALREADY_MAPPED:
+          runtime_card = card(CardStage::RUNTIME, std::string(RUNTIME_COPY_TITLE), RUNTIME_COPY_BODY,
+                              {std::format(RUNTIME_COPY_ACTION, facts.addon_file)}, CardButton::NONE);
+          break;
+        case nr::RuntimeLoadProblem::NONE:
+          break;
+      }
+      runtime_card.runtime_problem = session.load_problem;
+      return runtime_card;
+    }
     std::string next = (session.retry_in ? std::format("Retrying automatically in {} s.", (session.retry_in->count() + 999) / 1000)
                         : session.retries_exhausted ? std::string("Automatic retries stopped: change a setting, or retry now.")
                                                     : std::string("Retry now, or change a setting."));

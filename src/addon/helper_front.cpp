@@ -78,6 +78,10 @@ nr::SessionStatus SessionOf(const ipc::Status& status) {
     session.retry_in = std::chrono::milliseconds(status.retry_in_ms);
   }
   session.retries_exhausted = (status.retries_exhausted != 0u);
+  session.load_problem = (status.load_problem <= static_cast<uint32_t>(nr::RuntimeLoadProblem::ALREADY_MAPPED)
+                              ? static_cast<nr::RuntimeLoadProblem>(status.load_problem)
+                              : nr::RuntimeLoadProblem::NONE);
+  session.load_os_error = status.load_os_error;
   return session;
 }
 

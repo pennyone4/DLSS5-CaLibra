@@ -286,8 +286,31 @@ uint64_t SnippetLoadCount() {
   return snippet_load_count.load();
 }
 
+RuntimeLoadProblem ClassifyLoadLibraryError(uint32_t os_error) noexcept {
+  switch (os_error) {
+    case ERROR_MOD_NOT_FOUND:
+    case ERROR_PROC_NOT_FOUND:
+    case ERROR_DELAY_LOAD_FAILED:
+    case ERROR_SXS_CANT_GEN_ACTCTX:
+      return RuntimeLoadProblem::MISSING_DEPENDENCY;
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND:
+      return RuntimeLoadProblem::NOT_FOUND;
+    case ERROR_NOT_ENOUGH_MEMORY:
+    case ERROR_OUTOFMEMORY:
+    case ERROR_SHARING_VIOLATION:
+    case ERROR_LOCK_VIOLATION:
+    case ERROR_COMMITMENT_LIMIT:
+      return RuntimeLoadProblem::NONE;
+    default:
+      return RuntimeLoadProblem::INVALID_FILE;
+  }
+}
+
 NVSDK_NGX_Result Snippet::Load(const SnippetConfig& config) {
   snippet_load_count.fetch_add(1u);
+  last_load_problem_ = RuntimeLoadProblem::NONE;
+  last_load_os_error_ = 0u;
   if (abandoned_) {
     Log(LogLevel::ERR, "this Snippet was abandoned after a device loss and cannot be reused");
     return NVSDK_NGX_Result_FAIL_FeatureAlreadyExists;
@@ -301,11 +324,13 @@ NVSDK_NGX_Result Snippet::Load(const SnippetConfig& config) {
   std::error_code error;
   const auto snippet_path = std::filesystem::canonical(config.snippet_path, error);
   if (error) {
+    last_load_problem_ = RuntimeLoadProblem::NOT_FOUND;
     Logf(LogLevel::ERR, "snippet {} not found ({})", ToUtf8(config.snippet_path), error.message());
     return NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
   }
   const MappedRuntimeDecision decision = DecideMappedRuntime(snippet_path, MappedRuntimeCopies(snippet_path));
   if (decision.rule == MappedRuntimeRule::SAME_FILE) {
+    last_load_problem_ = RuntimeLoadProblem::ALREADY_MAPPED;
     Logf(LogLevel::ERR,
          "{} is already loaded in this game by another component, or stayed mapped after CaLibra unloaded it; CaLibra will "
          "not initialise it a second time (the loaded copy: {})",
@@ -318,6 +343,8 @@ NVSDK_NGX_Result Snippet::Load(const SnippetConfig& config) {
   ModuleReference module(LoadLibraryW(snippet_path.c_str()));
   if (!module) {
     const DWORD load_error = GetLastError();
+    last_load_problem_ = ClassifyLoadLibraryError(load_error);
+    last_load_os_error_ = load_error;
     Logf(LogLevel::ERR, "LoadLibraryW failed for {} ({})", ToUtf8(snippet_path), load_error);
     return NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
   }
@@ -329,6 +356,7 @@ NVSDK_NGX_Result Snippet::Load(const SnippetConfig& config) {
   void* const populate_parameters = ResolveExport(module.get(), "NVSDK_NGX_D3D12_PopulateParameters_Impl");
   if (init_ext == nullptr || create_feature == nullptr || evaluate_feature == nullptr || release_feature == nullptr
       || shutdown == nullptr) {
+    last_load_problem_ = RuntimeLoadProblem::INVALID_FILE;
     Logf(LogLevel::ERR, "{} lacks a required NVSDK_NGX_D3D12 export", ToUtf8(snippet_path));
     return NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
   }
@@ -370,6 +398,7 @@ NVSDK_NGX_Result Snippet::Load(const SnippetConfig& config) {
   // below may throw, or an exception would leave the spoof held by a freed module.
   void** const identity_slot = FindImportAddress(module.get(), "GetModuleFileNameW");
   if (identity_slot == nullptr) {
+    last_load_problem_ = RuntimeLoadProblem::INVALID_FILE;
     Log(LogLevel::ERR, "the snippet has no by-name GetModuleFileNameW import to spoof");
     return NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
   }
@@ -492,6 +521,7 @@ NVSDK_NGX_Result Snippet::BindVulkan(const VulkanBinding& binding) {
   }
   if (vk_init_ext2_ == nullptr || vk_create_feature_ == nullptr || vk_evaluate_feature_ == nullptr || vk_release_feature_ == nullptr
       || vk_shutdown_ == nullptr) {
+    last_load_problem_ = RuntimeLoadProblem::INVALID_FILE;
     Logf(LogLevel::ERR, "{} lacks a required NVSDK_NGX_VULKAN export", ToUtf8(config_.snippet_path));
     return NVSDK_NGX_Result_FAIL_UnableToInitializeFeature;
   }

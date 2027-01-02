@@ -650,7 +650,11 @@ const ParsedLookPreset* ResolveActiveLookPreset(std::string_view look_preset_key
 }
 
 std::string_view FirstRunPresetCodeForGame(std::wstring_view game_exe_path) noexcept {
-  return sources::FindPersonTable(game_exe_path) != nullptr ? std::string_view("a11") : std::string_view("r11");
+  const auto* table = sources::FindPersonTableWithDirCheck(game_exe_path, [](const std::wstring& dir) {
+    const DWORD attrs = GetFileAttributesW(dir.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u;
+  });
+  return table != nullptr ? "a11" : "r11";
 }
 
 uint32_t RestoreAllDefaultsAndFirstPreset(Settings* settings, std::wstring_view game_exe_path) {

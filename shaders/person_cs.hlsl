@@ -6679,4 +6679,26 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     InterlockedAdd(pick_readback_out[1], wave_hits);
   }
 }
+
+#elif CALIBRA_PERSON_PASS == 65
+Texture2D<float> rr_depth_in : register(t0);
+RWTexture2D<float> reversed_depth_out : register(u0);
+
+[numthreads(16, 16, 1)]
+void main(uint3 dtid : SV_DispatchThreadID) {
+  if (dtid.x >= depth_width || dtid.y >= depth_height) return;
+  const float z = rr_depth_in[dtid.xy];
+  precise float q = 0.f;
+  if (extra0 != 0u) {
+    if (isfinite(z)) {
+      q = ((flags & CALIBRA_PERSON_FLAG_INVERTED) != 0u) ? z : (1.f - z);
+    }
+  } else {
+    if (z > 0.f && isfinite(z)) {
+      precise const float inv_z = extra2 / z;
+      q = min(inv_z, 1.f);
+    }
+  }
+  reversed_depth_out[dtid.xy] = q;
+}
 #endif

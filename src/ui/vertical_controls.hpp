@@ -129,11 +129,22 @@ enum class PersonAdaptUiState : uint8_t {
   return PersonAdaptUiState::Idle;
 }
 
+[[nodiscard]] inline const copy::person::RuntimeNotice* PersonDepthNotice(const OverlayView& view) noexcept {
+  if (view.person_depth_state == sources::PersonDepthState::NO_STENCIL) {
+    return view.ray_reconstruction_active ? &copy::person::RAY_RECONSTRUCTION : &copy::person::MISSING_STENCIL;
+  }
+  if (view.person_depth_state == sources::PersonDepthState::UNAVAILABLE) return &copy::person::UNREADABLE_DEPTH;
+  return nullptr;
+}
+
 [[nodiscard]] inline std::string_view PersonUnavailable(const OverlayView& view, const Settings& settings,
                                                         bool picking = false) noexcept {
   if (const auto base = PersonBaseUnavailable(view, settings); !base.empty()) return base;
-  if (view.person_has_table) return {};
-  if (picking || sources::ParsePersonIds(settings.person_ids).Empty()) return "先在下方适配本游戏才能用";
+  if (const auto* notice = PersonDepthNotice(view)) return notice->why;
+  if (!view.person_has_table && (picking || sources::ParsePersonIds(settings.person_ids).Empty())) {
+    return "先在下方适配本游戏才能用";
+  }
+  if (view.person_build_status == sources::PersonBuildStatus::FAILED) return copy::person::FAILED.why;
   return {};
 }
 
@@ -164,8 +175,14 @@ inline bool ClearPersonAdapt(Settings* s) noexcept {
       : "调低可让人物肤质更柔和干净";
 }
 
-[[nodiscard]] inline std::string_view PersonPickCursorTip(const sources::PersonPickUiState& st) noexcept {
-  if (!st.active || !st.hover_valid || !st.hover_ready) return {};
+[[nodiscard]] inline std::string_view PersonPickCursorTip(
+    const sources::PersonPickUiState& st, sources::PersonDepthState depth = sources::PersonDepthState::UNKNOWN,
+    bool ray_reconstruction = false) noexcept {
+  if (!st.active || !st.hover_valid) return {};
+  if (depth == sources::PersonDepthState::NO_STENCIL) {
+    return ray_reconstruction ? copy::person::PICK_TIP_RR : copy::person::PICK_TIP_MISSING_STENCIL;
+  }
+  if (!st.hover_ready) return {};
   if (st.hover_id == 0u) return "这里没亮，选不了";
   if (st.hover_ratio > 0.5f) return "这是背景，移到人物身上再点";
   return "点击选中这类人物";
@@ -2015,8 +2032,10 @@ struct ClarityDisplay {
   return {};
 }
 
+inline constexpr std::array<uint32_t, 3> LATER_LAYER_TIERS_IN_UI_ORDER{0u, 2u, 1u};
+
 struct LaterLayerTierDisplay {
-  int shown_ui_index = 0;
+  int shown_ui_index = -1;
   bool disabled = false;
   bool is_modified = false;
   bool reset_allowed = false;
@@ -2024,15 +2043,11 @@ struct LaterLayerTierDisplay {
 };
 
 [[nodiscard]] inline LaterLayerTierDisplay ComputeLaterLayerTierDisplay(
-    const OverlayView& view, const Settings& settings, uint32_t pass_idx, bool read_only = false,
-    bool person_picking = false) noexcept {
+    const OverlayView& view, const Settings& settings, uint32_t pass_idx, bool read_only = false) noexcept {
   LaterLayerTierDisplay out{};
-  if (settings.later_layer_tier == 0u) {
-    out.shown_ui_index = 0;
-  } else if (settings.later_layer_tier == 1u) {
-    out.shown_ui_index = 1;
-  } else {
-    out.shown_ui_index = -1;
+  const auto& tiers = LATER_LAYER_TIERS_IN_UI_ORDER;
+  if (const auto it = std::find(tiers.begin(), tiers.end(), settings.later_layer_tier); it != tiers.end()) {
+    out.shown_ui_index = static_cast<int>(it - tiers.begin());
   }
   out.is_modified = (settings.later_layer_tier != DefaultSettings().later_layer_tier);
 
@@ -2063,9 +2078,6 @@ struct LaterLayerTierDisplay {
   } else if (pass_bucket != p1_bucket) {
     out.disabled = true;
     out.disable_reason = copy::LATER_LAYER_TIER_DIFF_STAGE_TIP;
-  } else if (p1_bucket == 1u && PersonActive(view, settings, person_picking)) {
-    out.disabled = true;
-    out.disable_reason = copy::LATER_LAYER_TIER_PERSON_TIP;
   }
 
   out.reset_allowed = !out.disabled && out.is_modified;
@@ -2074,9 +2086,10 @@ struct LaterLayerTierDisplay {
 
 [[nodiscard]] inline bool ApplyLaterLayerTierClick(
     const LaterLayerTierDisplay& disp, uint32_t clicked_ui_index, uint32_t* stored_tier) noexcept {
-  if (disp.disabled || stored_tier == nullptr || clicked_ui_index > 1u) return false;
-  if (*stored_tier == clicked_ui_index) return false;
-  *stored_tier = clicked_ui_index;
+  if (disp.disabled || stored_tier == nullptr || clicked_ui_index >= LATER_LAYER_TIERS_IN_UI_ORDER.size()) return false;
+  const uint32_t tier = LATER_LAYER_TIERS_IN_UI_ORDER[clicked_ui_index];
+  if (*stored_tier == tier) return false;
+  *stored_tier = tier;
   return true;
 }
 

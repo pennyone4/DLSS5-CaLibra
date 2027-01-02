@@ -115,6 +115,9 @@ struct OverlayView {
   // for this snapshot; null for non-D3D12, bridged, helper, 32-bit, unknown, inactive, stopped, or pre-first-frame views.
   const void* style_c_native_d3d12_device = nullptr;
   bool person_has_table = true;
+  bool ray_reconstruction_active = false;
+  sources::PersonDepthState person_depth_state = sources::PersonDepthState::UNKNOWN;
+  sources::PersonBuildStatus person_build_status = sources::PersonBuildStatus::IDLE;
   sources::PersonPickFeedback person_pick{};
   std::filesystem::path presets_dir;
   std::wstring game_exe_path;

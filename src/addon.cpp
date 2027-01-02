@@ -58,6 +58,7 @@
 #include "addon/reshade_gl_host.hpp"
 #include "addon/reshade_version.hpp"
 #include "addon/reshade_vk_host.hpp"
+#include "addon/rr_observer.hpp"
 #include "addon/swapchain_selector.hpp"
 #include "addon/swapchain_usage.hpp"
 #include "addon/calibra_catch.hpp"
@@ -1265,6 +1266,9 @@ void OnDestroyCommandQueue(api::command_queue* queue) {
 void OnDestroyDevice(api::device* device) {
   try {
     if (device->get_api() == api::device_api::d3d12) g_state->hud_tags.Clear();  // HUD-less: no reference outlives the device
+    if (addon::RrObserver::IsArmed() && device->get_api() == api::device_api::d3d12) {
+      addon::RrObserver::Instance().OnDestroyDevice(reinterpret_cast<ID3D12Device*>(device->get_native()));
+    }
     // A D3D11 device's bridge goes after the lock. It releases the private device ReShade
     // returned, whose destroy_device comes back into this handler on this thread.
     std::unique_ptr<bridge::D3D11Bridge> d3d11_bridge;
@@ -1408,7 +1412,8 @@ void OnDestroyCommandList(api::command_list* cmd_list) {
       }
       return;
     }
-    if (addon::FindListState(cmd_list) == nullptr) return;
+    addon::ListState* const list_state = addon::FindListState(cmd_list);
+    if (list_state == nullptr) return;
     api::device* const device = cmd_list->get_device();
     const std::vector<uint64_t> unsubmitted = addon::DestroyListState(cmd_list);
     if (!unsubmitted.empty()) {
@@ -1448,6 +1453,9 @@ void OnResetCommandList(api::command_list* cmd_list) {
     list_state->executed = false;
     list_state->shadow.OnReset(addon::TrackingEpoch());  // 0 while tracking is off: unknown until the next Reset
     list_state->reset_epoch = g_state->submit_epochs.AtReset();
+    if (addon::RrObserver::IsObserving()) {
+      addon::RrObserver::Instance().OnResetCommandList(reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native()));
+    }
   }
   CALIBRA_CATCH("reset_command_list", )
 }
@@ -1801,9 +1809,195 @@ void BeforeFgResized(IDXGISwapChain* chain, UINT count, IUnknown* const* queues,
   } CALIBRA_CATCH("before_fg_resize", )
 }
 
+ID3D12Resource* ResolveRrDsvFallback(api::device* device, api::resource_view view) {
+  if (device == nullptr || view.handle == 0u) return nullptr;
+  return reinterpret_cast<ID3D12Resource*>(device->get_resource_from_view(view).handle);
+}
+
+void OnRrInitResource(api::device* device, const api::resource_desc& desc,
+                      const api::subresource_data* /*initial_data*/, api::resource_usage /*initial_state*/,
+                      api::resource resource) {
+  if ((static_cast<uint32_t>(desc.usage) & static_cast<uint32_t>(api::resource_usage::depth_stencil)) == 0u) return;
+  try {
+    if (device == nullptr || device->get_api() != api::device_api::d3d12 || resource.handle == 0u) return;
+    auto* const native_res = reinterpret_cast<ID3D12Resource*>(resource.handle);
+    const D3D12_RESOURCE_DESC native_desc = native_res->GetDesc();
+    if ((native_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0u) return;
+    addon::RrObserver::Instance().OnInitResource(
+        reinterpret_cast<ID3D12Device*>(device->get_native()), native_res, native_desc);
+  }
+  CALIBRA_CATCH("rr_init_resource", )
+}
+
+void OnRrDestroyResource(api::device* device, api::resource resource) {
+  try {
+    if (device == nullptr || device->get_api() != api::device_api::d3d12 || resource.handle == 0u) return;
+    addon::RrObserver::Instance().OnDestroyResource(
+        reinterpret_cast<ID3D12Device*>(device->get_native()), reinterpret_cast<ID3D12Resource*>(resource.handle));
+  }
+  CALIBRA_CATCH("rr_destroy_resource", )
+}
+
+void OnRrInitResourceView(api::device* device, api::resource resource, api::resource_usage usage_type,
+                          const api::resource_view_desc& /*desc*/, api::resource_view view) {
+  const uint32_t u = static_cast<uint32_t>(usage_type);
+  if ((u & static_cast<uint32_t>(api::resource_usage::depth_stencil)) == 0u) return;
+  try {
+    if (device == nullptr || device->get_api() != api::device_api::d3d12 || view.handle == 0u) return;
+    const bool writable = (u & static_cast<uint32_t>(api::resource_usage::depth_stencil_write)) != 0u;
+    addon::RrObserver::Instance().OnInitDsvView(
+        reinterpret_cast<ID3D12Device*>(device->get_native()), view.handle,
+        reinterpret_cast<ID3D12Resource*>(resource.handle), writable);
+  }
+  CALIBRA_CATCH("rr_init_resource_view", )
+}
+
+void OnRrDestroyResourceView(api::device* device, api::resource_view view) {
+  try {
+    if (device == nullptr || device->get_api() != api::device_api::d3d12 || view.handle == 0u) return;
+    addon::RrObserver::Instance().OnDestroyDsvView(reinterpret_cast<ID3D12Device*>(device->get_native()), view.handle);
+  }
+  CALIBRA_CATCH("rr_destroy_resource_view", )
+}
+
+void OnRrBarrier(api::command_list* cmd_list, uint32_t count, const api::resource* resources,
+                 const api::resource_usage* /*old_states*/, const api::resource_usage* /*new_states*/) {
+  if (!addon::RrObserver::IsObserving()) return;
+  try {
+    if (cmd_list == nullptr || count == 0u || resources == nullptr ||
+        cmd_list->get_device()->get_api() != api::device_api::d3d12) {
+      return;
+    }
+    ID3D12Resource* stack_buf[32]{};
+    std::vector<ID3D12Resource*> heap_buf;
+    ID3D12Resource** ptrs = stack_buf;
+    if (count > std::size(stack_buf)) {
+      heap_buf.resize(count);
+      ptrs = heap_buf.data();
+    }
+    for (uint32_t i = 0u; i < count; ++i) {
+      ptrs[i] = reinterpret_cast<ID3D12Resource*>(resources[i].handle);
+    }
+    addon::RrObserver::Instance().OnReShadeBarrier(
+        reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native()),
+        std::span<ID3D12Resource* const>(ptrs, count));
+  }
+  CALIBRA_CATCH("rr_barrier", )
+}
+
+void OnRrBindRenderTargetsAndDepthStencil(api::command_list* cmd_list, uint32_t /*count*/,
+                                          const api::resource_view* /*rtvs*/, api::resource_view dsv) {
+  if (!addon::RrObserver::IsObserving()) return;
+  try {
+    if (cmd_list == nullptr || cmd_list->get_device()->get_api() != api::device_api::d3d12) return;
+    addon::RrObserver::Instance().OnBindDsv(
+        reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native()), dsv.handle,
+        ResolveRrDsvFallback(cmd_list->get_device(), dsv), /*current_authoritative=*/true);
+  }
+  CALIBRA_CATCH("rr_bind_dsv", )
+}
+
+bool OnRrBeginRenderPass(api::command_list* cmd_list, uint32_t /*count*/,
+                         const api::render_pass_render_target_desc* /*rts*/,
+                         const api::render_pass_depth_stencil_desc* ds, api::render_pass_flags /*flags*/) {
+  if (!addon::RrObserver::IsObserving()) return false;
+  try {
+    if (cmd_list == nullptr || cmd_list->get_device()->get_api() != api::device_api::d3d12) return false;
+    const bool has_dsv = (ds != nullptr && ds->view.handle != 0u);
+    addon::RrObserver::Instance().OnBeginRenderPass(
+        reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native()), ds,
+        (has_dsv ? ResolveRrDsvFallback(cmd_list->get_device(), ds->view) : nullptr),
+        /*current_authoritative=*/true);
+  }
+  CALIBRA_CATCH("rr_begin_render_pass", false)
+  return false;
+}
+
+bool OnRrEndRenderPass(api::command_list* cmd_list) {
+  if (!addon::RrObserver::IsObserving()) return false;
+  try {
+    if (cmd_list == nullptr || cmd_list->get_device()->get_api() != api::device_api::d3d12) return false;
+    addon::RrObserver::Instance().OnEndRenderPass(reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native()));
+  }
+  CALIBRA_CATCH("rr_end_render_pass", false)
+  return false;
+}
+
+bool OnRrClearDepthStencilView(api::command_list* cmd_list, api::resource_view dsv, const float* depth,
+                               const uint8_t* stencil, uint32_t /*rect_count*/, const api::rect* /*rects*/) {
+  if (!addon::RrObserver::IsObserving()) return false;
+  try {
+    if (cmd_list == nullptr || cmd_list->get_device()->get_api() != api::device_api::d3d12) return false;
+    addon::RrObserver::Instance().OnClearDsv(
+        reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native()), dsv.handle,
+        ResolveRrDsvFallback(cmd_list->get_device(), dsv),
+        depth != nullptr, (depth != nullptr ? *depth : 0.f), stencil != nullptr,
+        /*current_authoritative=*/true);
+  }
+  CALIBRA_CATCH("rr_clear_dsv", false)
+  return false;
+}
+
+bool OnRrCopyResource(api::command_list* cmd_list, api::resource /*source*/, api::resource dest) {
+  if (!addon::RrObserver::IsObserving()) return false;
+  try {
+    if (cmd_list == nullptr || cmd_list->get_device()->get_api() != api::device_api::d3d12) return false;
+    addon::RrObserver::Instance().OnWriteDestination(
+        reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native()),
+        reinterpret_cast<ID3D12Resource*>(dest.handle));
+  }
+  CALIBRA_CATCH("rr_copy_resource", false)
+  return false;
+}
+
+bool OnRrCopyTextureRegion(api::command_list* cmd_list, api::resource /*source*/, uint32_t /*src_sub*/,
+                           const api::subresource_box* /*src_box*/, api::resource dest, uint32_t /*dst_sub*/,
+                           const api::subresource_box* /*dst_box*/, api::filter_mode /*filter*/) {
+  if (!addon::RrObserver::IsObserving()) return false;
+  try {
+    if (cmd_list == nullptr || cmd_list->get_device()->get_api() != api::device_api::d3d12) return false;
+    addon::RrObserver::Instance().OnWriteDestination(
+        reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native()),
+        reinterpret_cast<ID3D12Resource*>(dest.handle));
+  }
+  CALIBRA_CATCH("rr_copy_texture_region", false)
+  return false;
+}
+
+bool OnRrCopyBufferToTexture(api::command_list* cmd_list, api::resource /*source*/, uint64_t /*src_offset*/,
+                             uint32_t /*row_length*/, uint32_t /*slice_height*/, api::resource dest,
+                             uint32_t /*dst_sub*/, const api::subresource_box* /*dst_box*/) {
+  if (!addon::RrObserver::IsObserving()) return false;
+  try {
+    if (cmd_list == nullptr || cmd_list->get_device()->get_api() != api::device_api::d3d12) return false;
+    addon::RrObserver::Instance().OnWriteDestination(
+        reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native()),
+        reinterpret_cast<ID3D12Resource*>(dest.handle));
+  }
+  CALIBRA_CATCH("rr_copy_buffer_to_texture", false)
+  return false;
+}
+
+bool OnRrResolveTextureRegion(api::command_list* cmd_list, api::resource /*source*/, uint32_t /*src_sub*/,
+                              const api::subresource_box* /*src_box*/, api::resource dest, uint32_t /*dst_sub*/,
+                              uint32_t /*dst_x*/, uint32_t /*dst_y*/, uint32_t /*dst_z*/, api::format /*format*/) {
+  if (!addon::RrObserver::IsObserving()) return false;
+  try {
+    if (cmd_list == nullptr || cmd_list->get_device()->get_api() != api::device_api::d3d12) return false;
+    addon::RrObserver::Instance().OnWriteDestination(
+        reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native()),
+        reinterpret_cast<ID3D12Resource*>(dest.handle));
+  }
+  CALIBRA_CATCH("rr_resolve_texture_region", false)
+  return false;
+}
+
 void BeforeFgInitDevice(api::device* device) {
   try {
     const auto graphics = device->get_api();
+    if (addon::RrObserver::IsArmed() && graphics == api::device_api::d3d12 && !t_holds_lock_for_nr) {
+      addon::RrObserver::Instance().OnInitDevice(reinterpret_cast<ID3D12Device*>(device->get_native()));
+    }
     if (graphics != api::device_api::d3d12 && graphics != api::device_api::vulkan) return;
     // A bridged game can create CaLibra's private D3D12 device while running NR.
     if (t_holds_lock_for_nr || addon::streamline::Installed()) return;
@@ -2858,7 +3052,9 @@ void OnPresent(api::command_queue* queue, api::swapchain* swapchain, const api::
       std::string error;
       entry.context = addon::DeviceContext::Create(
           native_device, {.snippet_path = entry.snippet_path, .application_data_path = state.ngx_data_directory}, &error,
-          {.bridged = Bridged(entry), .dlss_stages = entry.d3d11});  // A Direct3D 11 bridge's context runs the DLSS stages
+          {.bridged = Bridged(entry),
+           .dlss_stages = entry.d3d11,
+          });  // A Direct3D 11 bridge's context runs the DLSS stages
       if (!entry.context) {
         entry.rejected = true;
         // Safe under the lock: release_after_unlock and relay_after_unlock still hold the proxies.
@@ -3822,7 +4018,10 @@ void BuildOverlayViewLocked(AddonState& state, api::effect_runtime* runtime,
     style_c_host_facts.setup_stopped = view.setup.stopped;
     view.style_c_native_d3d12_device = ui::ResolveStyleCNativeD3D12Device(style_c_host_facts);
     view.person_has_table = (state.settings.person_table != 0u && calibra::sources::ProcessPersonTable() != nullptr);
+    view.ray_reconstruction_active = facts.ray_reconstruction;
     if (found != state.devices.end() && !Bridged(found->second) && found->second.context) {
+      view.person_depth_state = found->second.context->ObservedPersonDepth();
+      view.person_build_status = found->second.context->PersonBuildStatus();
       view.person_pick = found->second.context->PollPersonPick();
     }
     if (found != state.devices.end() && setup_finished && found->second.vulkan) {
@@ -4118,6 +4317,25 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
   if (g_state->dlss_unavailable_reason.empty()) {
     addon::RegisterTrackingEvents();  // once, and never unregistered while the game runs
     g_state->tracking_registered = true;
+  }
+  if (calibra::sources::ProcessPersonTable() != nullptr && hooks_started && g_state->dlss_unavailable_reason.empty() &&
+      addon::host::ReshadePinned()) {
+    addon::RrObserver::Instance().SetPinOnFirstHook(true);
+    addon::RrObserver::Instance().SetArmed(true);
+    reshade::register_event<reshade::addon_event::init_resource>(OnRrInitResource);
+    reshade::register_event<reshade::addon_event::destroy_resource>(OnRrDestroyResource);
+    reshade::register_event<reshade::addon_event::init_resource_view>(OnRrInitResourceView);
+    reshade::register_event<reshade::addon_event::destroy_resource_view>(OnRrDestroyResourceView);
+    reshade::register_event<reshade::addon_event::barrier>(OnRrBarrier);
+    reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(OnRrBindRenderTargetsAndDepthStencil);
+    reshade::register_event<reshade::addon_event::begin_render_pass>(OnRrBeginRenderPass);
+    reshade::register_event<reshade::addon_event::end_render_pass>(OnRrEndRenderPass);
+    reshade::register_event<reshade::addon_event::clear_depth_stencil_view>(OnRrClearDepthStencilView);
+    reshade::register_event<reshade::addon_event::copy_resource>(OnRrCopyResource);
+    reshade::register_event<reshade::addon_event::copy_texture_region>(OnRrCopyTextureRegion);
+    reshade::register_event<reshade::addon_event::copy_buffer_to_texture>(OnRrCopyBufferToTexture);
+    reshade::register_event<reshade::addon_event::resolve_texture_region>(OnRrResolveTextureRegion);
+    nr::Log(nr::LogLevel::INFO, "RR observer: armed in idle tier for matched person table");
   }
   reshade::register_overlay(addon::host::OVERLAY_TITLE, OnDrawOverlay);
 

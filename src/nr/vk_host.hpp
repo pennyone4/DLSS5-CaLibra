@@ -33,6 +33,8 @@ class VkHost final : public Host {
 
   [[nodiscard]] const Snippet& GetSnippet() const { return snippet_; }
   [[nodiscard]] bool LegacyRuntime() const override { return snippet_.LegacyRuntime(); }
+  [[nodiscard]] RuntimeLoadProblem LastLoadProblem() const override { return snippet_.LastLoadProblem(); }
+  [[nodiscard]] uint32_t LastLoadOsError() const override { return snippet_.LastLoadOsError(); }
   // SnippetConfig::initialize_core_for_device for the next LoadRuntime. The owner decides it at each present (the game created no DLSS on the device
   // yet, so an NGX core already loaded in the process is initialised for it too), not once at creation, which may come before the game's own DLSS.
   void SetInitializeCoreForDevice(bool initialize) { config_.initialize_core_for_device = initialize; }

@@ -14,9 +14,10 @@ struct PersonTable {
   uint32_t hero_ids;
   float far_log2;
   float height_scale;
+  float near_cm = 10.f;
 };
 
-inline constexpr PersonTable WUTHERING_WAVES_PERSON_TABLE{0x4444u, 0x4400u, -13.f, 18.4f};
+inline constexpr PersonTable WUTHERING_WAVES_PERSON_TABLE{0x4444u, 0x4400u, -13.f, 18.4f, 10.f};
 
 inline constexpr size_t MAX_PERSON_IDS = 16u;
 inline constexpr float ADAPT_FAR_LOG2 = -13.f;
@@ -128,6 +129,9 @@ enum class PersonSourceKind : uint8_t {
   USER_IDS = 2u,
 };
 
+enum class PersonDepthState : uint8_t { UNKNOWN, HAS_STENCIL, NO_STENCIL, UNAVAILABLE };
+enum class PersonBuildStatus : uint8_t { IDLE, BUILDING, READY, FAILED };
+
 [[nodiscard]] constexpr PersonSourceKind ResolvePersonSource(const PersonTable* table, bool table_enabled,
                                                              const PersonIdList& user_ids, bool picking) noexcept {
   if (picking) return PersonSourceKind::NONE;
@@ -136,20 +140,50 @@ enum class PersonSourceKind : uint8_t {
   return PersonSourceKind::NONE;
 }
 
-[[nodiscard]] constexpr const PersonTable* FindPersonTable(std::wstring_view path) noexcept {
+inline constexpr std::wstring_view WUTHERING_WAVES_EXECUTABLE = L"Client-Win64-Shipping.exe";
+
+[[nodiscard]] constexpr bool PersonPathCharEqual(wchar_t a, wchar_t b) noexcept {
   const auto lower = [](wchar_t c) { return c >= L'A' && c <= L'Z' ? c + (L'a' - L'A') : c; };
-  const auto equal = [&](wchar_t a, wchar_t b) { return lower(a) == lower(b); };
-  constexpr std::wstring_view executable = L"Client-Win64-Shipping.exe";
-  constexpr std::wstring_view game = L"Wuthering Waves";
+  return lower(a) == lower(b);
+}
+
+[[nodiscard]] constexpr bool PersonPathEqual(std::wstring_view a, std::wstring_view b) noexcept {
+  return std::equal(a.begin(), a.end(), b.begin(), b.end(), PersonPathCharEqual);
+}
+
+[[nodiscard]] constexpr const PersonTable* FindPersonTable(std::wstring_view path) noexcept {
   const size_t separator = path.find_last_of(L"/\\");
-  if (separator == path.npos) return nullptr;
-  const auto filename = path.substr(separator + 1u);
+  if (separator == path.npos || !PersonPathEqual(path.substr(separator + 1u), WUTHERING_WAVES_EXECUTABLE)) return nullptr;
   const auto directory = path.substr(0u, separator);
-  if (std::equal(filename.begin(), filename.end(), executable.begin(), executable.end(), equal) &&
-      std::search(directory.begin(), directory.end(), game.begin(), game.end(), equal) != directory.end()) {
-    return &WUTHERING_WAVES_PERSON_TABLE;
+  for (const std::wstring_view name : {L"Wuthering Waves", L"WutheringWaves", L"\u9e23\u6f6e"}) {
+    if (std::search(directory.begin(), directory.end(), name.begin(), name.end(), PersonPathCharEqual) != directory.end()) {
+      return &WUTHERING_WAVES_PERSON_TABLE;
+    }
   }
   return nullptr;
+}
+
+template <typename DirExists>
+[[nodiscard]] const PersonTable* FindPersonTableWithDirCheck(std::wstring_view path, DirExists&& dir_exists) {
+  if (const auto* table = FindPersonTable(path)) return table;
+  const size_t exe_sep = path.find_last_of(L"/\\");
+  if (exe_sep == path.npos || !PersonPathEqual(path.substr(exe_sep + 1u), WUTHERING_WAVES_EXECUTABLE)) return nullptr;
+  const auto win64 = path.substr(0u, exe_sep);
+  const size_t win64_sep = win64.find_last_of(L"/\\");
+  if (win64_sep == path.npos || !PersonPathEqual(win64.substr(win64_sep + 1u), L"Win64")) return nullptr;
+  const auto binaries = win64.substr(0u, win64_sep);
+  const size_t binaries_sep = binaries.find_last_of(L"/\\");
+  if (binaries_sep == path.npos || !PersonPathEqual(binaries.substr(binaries_sep + 1u), L"Binaries")) return nullptr;
+  const auto client = binaries.substr(0u, binaries_sep + 1u);
+  const auto exists = [&](std::wstring_view parent, std::wstring_view leaf) {
+    std::wstring dir(client);
+    dir.append(parent);
+    dir.push_back(client.back());
+    dir.append(leaf);
+    return dir_exists(dir);
+  };
+  return exists(L"Content", L"Aki") && (exists(L"Plugins", L"Kuro") || exists(L"Config", L"Kuro"))
+      ? &WUTHERING_WAVES_PERSON_TABLE : nullptr;
 }
 
 struct PersonPickRequest {

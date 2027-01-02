@@ -5,6 +5,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -30,6 +31,7 @@ struct DepthFormatInfo {
 
 // Maps a D3D12 depth resource format to its read-only depth SRV (and optional stencil plane SRV).
 [[nodiscard]] DepthFormatInfo ResolveDepthFormat(DXGI_FORMAT resource_format) noexcept;
+[[nodiscard]] PersonDepthState ObservePersonDepth(ID3D12Resource* depth, nr::Rect region) noexcept;
 
 // Computes tile side length T = max(ceil(w/144), ceil(h/90)).
 [[nodiscard]] constexpr uint32_t PersonTileSize(nr::Size depth_size) noexcept {
@@ -118,8 +120,12 @@ class PersonMask {
   // Test helper: blocks until the background build finishes, returning true if ready.
   bool WaitReadyForTest(nr::Size init_depth = {}, nr::Size init_canvas = {}, bool table = false);
   [[nodiscard]] bool IsReady() const noexcept {
-    return build_state_.load(std::memory_order_acquire) == BuildState::READY;
+    return core_ready_.load(std::memory_order_acquire);
   }
+  [[nodiscard]] PersonBuildStatus BuildStatus(bool core_only = false) const noexcept;
+  void ResetFailedBuild() noexcept;
+  void SetFailBuildCountForTest(unsigned count) noexcept { fail_builds_for_test_ = count; }
+  void SetBuildCooldownForTest(std::chrono::milliseconds cooldown) noexcept { build_cooldown_ = cooldown; }
 
   ID3D12Resource* RecordMask(ID3D12GraphicsCommandList* list, uint32_t slot, const PersonMaskParams& params);
 
@@ -206,6 +212,7 @@ class PersonMask {
                                   const PersonMaskParams& params, const DepthFormatInfo& fmt, nr::Rect rect);
   bool EnsureCaptureSurfaces(nr::Size depth_size, bool need_stencil);
   void RetireDepthSurfaces();
+  void RetireMaskSurfaces();
   void RetireTrackSurfaces();
   void RetireCanvasSurfaces();
   void RetireKeepSurfaces();
@@ -250,6 +257,13 @@ class PersonMask {
   nr::Timeline& timeline_;
 
   std::atomic<BuildState> build_state_{BuildState::UNSTARTED};
+  std::atomic<bool> core_ready_{false};
+  std::atomic<bool> legacy_ready_{false};
+  static constexpr unsigned MAX_BUILD_ATTEMPTS = 3u;
+  unsigned build_attempts_ = 0u;
+  unsigned fail_builds_for_test_ = 0u;
+  std::chrono::milliseconds build_cooldown_{2000};
+  std::chrono::steady_clock::time_point build_failed_at_{};
   std::thread build_worker_;
   Microsoft::WRL::ComPtr<ID3D12RootSignature> root_signature_;
   Microsoft::WRL::ComPtr<ID3D12CommandSignature> dispatch_sig_;
@@ -387,6 +401,7 @@ class PersonMask {
   nr::Mark last_use_;
   bool logged_first_success_ = false;
   std::string last_error_logged_;
+  bool no_stencil_logged_ = false;
   bool alloc_fail_logged_ = false;
 };
 

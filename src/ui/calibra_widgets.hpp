@@ -395,6 +395,6 @@ void DrawSplitScreenOverlay(OverlayState* state, const Palette& palette, bool in
                             OpticalTooltipQueue* tooltips = nullptr);
 
 void DrawPersonPickOverlay(OverlayState* state, const Palette& palette, ImVec2 panel_min, ImVec2 panel_max,
-                           bool popup_or_modal_open);
+                           bool popup_or_modal_open, sources::PersonDepthState depth, bool ray_reconstruction);
 
 }  // namespace calibra::ui::r24

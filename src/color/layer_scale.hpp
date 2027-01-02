@@ -71,6 +71,8 @@ class LayerScale {
 
   bool Initialize(ID3D12Device* device, std::string* error);
   bool RecordDownscale(ID3D12GraphicsCommandList* list, uint32_t slot, const LayerDownscalePass& pass);
+  bool RecordMask(ID3D12GraphicsCommandList* list, uint32_t slot, ID3D12Resource* source,
+                  ID3D12Resource* target, nr::Size size);
   bool RecordMotion(ID3D12GraphicsCommandList* list, uint32_t slot, const MotionPass& pass);
   bool RecordMoments(ID3D12GraphicsCommandList* list, uint32_t slot, const LayerMomentsPass& pass);
   bool RecordSolve(ID3D12GraphicsCommandList* list, uint32_t slot, const LayerSolvePass& pass);
@@ -97,6 +99,7 @@ class LayerScale {
   Microsoft::WRL::ComPtr<ID3D12RootSignature> root_signature_;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> down_pipeline_;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> motion_pipeline_;
+  Microsoft::WRL::ComPtr<ID3D12PipelineState> mask_pipeline_;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> moments_pipeline_;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> solve_pipeline_;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> steady_pipeline_;

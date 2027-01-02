@@ -382,6 +382,8 @@ void Helper::FillStatus(ipc::Status* out) const {
   for (size_t i = 0; i < nr::MAX_PASSES; ++i) out->models[i] = {static_cast<uint8_t>(session.pass_models[i].network), session.pass_models[i].style};
   out->legacy_runtime = session.legacy_runtime ? 1u : 0u;
   out->keep_faces_supported = status.keep_faces_supported ? 1u : 0u;
+  out->load_problem = static_cast<uint32_t>(session.load_problem);
+  out->load_os_error = session.load_os_error;
   ipc::CopyText(out->blocked, status.blocked);
   ipc::CopyText(out->output_problem, status.output_problem);
   ipc::CopyText(out->placement_note, status.placement_note);

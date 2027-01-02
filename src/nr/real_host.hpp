@@ -29,6 +29,8 @@ class RealHost final : public Host {
 
   [[nodiscard]] const Snippet& GetSnippet() const { return snippet_; }
   [[nodiscard]] bool LegacyRuntime() const override { return snippet_.LegacyRuntime(); }
+  [[nodiscard]] RuntimeLoadProblem LastLoadProblem() const override { return snippet_.LastLoadProblem(); }
+  [[nodiscard]] uint32_t LastLoadOsError() const override { return snippet_.LastLoadOsError(); }
 
  private:
   Microsoft::WRL::ComPtr<ID3D12Device> device_;

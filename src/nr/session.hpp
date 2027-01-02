@@ -45,6 +45,7 @@ struct LayerEvalTarget {
   ID3D12Resource* color = nullptr;
   ID3D12Resource* output = nullptr;
   BoundResource motion;
+  BoundResource control_mask;
   float motion_scale_x = 1.f;
   float motion_scale_y = 1.f;
   Size size;
@@ -259,6 +260,8 @@ class Session {
   bool first_use_paid_ = false;  // the one-time per-device NR cost has been paid
   bool create_failed_ = false;  // SessionStatus::create_failed
   uint32_t create_result_ = 0u;  // SessionStatus::create_result
+  RuntimeLoadProblem load_problem_ = RuntimeLoadProblem::NONE;
+  uint32_t load_os_error_ = 0u;
   uint32_t pass_count_ = 1u;
   uint32_t passes_limit_ = 10u;
   std::array<uint32_t, MAX_PASSES> presets_ = {};

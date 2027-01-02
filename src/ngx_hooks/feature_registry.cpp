@@ -5,6 +5,7 @@
 #include <mutex>
 
 #include "ngx_hooks/ngx_parameters.hpp"
+#include "nvsdk_ngx_defs_dlssd.h"
 
 namespace calibra::ngx_hooks {
 namespace {
@@ -20,6 +21,7 @@ CreateSnapshot ReadCreateSnapshot(const NVSDK_NGX_Parameter& parameters) {
                  ReadUint(parameters, NVSDK_NGX_Parameter_OutHeight).value_or(0u)},
       .perf_quality = ReadInt(parameters, NVSDK_NGX_Parameter_PerfQualityValue).value_or(-1),
       .flags = ReadInt(parameters, NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags).value_or(0),
+      .use_hw_depth = (ReadUint(parameters, NVSDK_NGX_Parameter_Use_HW_Depth).value_or(0u) == 1u),
   };
 }
 

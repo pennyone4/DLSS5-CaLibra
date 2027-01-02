@@ -19,6 +19,7 @@
 #include "addon/frame_trigger.hpp"
 #include "addon/placement.hpp"
 #include "addon/recording_status.hpp"
+#include "addon/rr_observer.hpp"
 #include "addon/stage_book.hpp"
 #include "addon/stage_math.hpp"
 #include "color/encoding.hpp"
@@ -239,6 +240,13 @@ class DeviceContext {
   [[nodiscard]] sources::PersonPickFeedback PollPersonPick() {
     return present_source_->Pipeline().PollPersonPick();
   }
+  [[nodiscard]] sources::PersonDepthState ObservedPersonDepth() const noexcept {
+    if (rr_panel_override_) return rr_panel_state_;
+    return present_source_->Pipeline().ObservedPersonDepth();
+  }
+  [[nodiscard]] sources::PersonBuildStatus PersonBuildStatus() const noexcept {
+    return present_source_->Pipeline().PersonBuildStatus();
+  }
   [[nodiscard]] sources::PersonPickFeedback LastPersonPick() const noexcept {
     return present_source_->Pipeline().LastPersonPick();
   }
@@ -273,6 +281,12 @@ class DeviceContext {
   // motion source. NR's heartbeat counts NR frames from these, never from presents: a DLSS placement keeps its status while the game's DLSS idles.
   [[nodiscard]] uint64_t NrRecordings() const { return nr_recordings_; }
   [[nodiscard]] sources::MotionSource LatestMotionSource() const { return status_.motion_source; }
+  // Test hooks for offline RR person-mask integration tests.
+  void SetPersonTableOverrideForTest(const sources::PersonTable* table) noexcept {
+    person_table_override_for_test_ = table;
+    if (present_source_) present_source_->Pipeline().SetPersonTableOverrideForTest(table);
+  }
+  [[nodiscard]] sources::NrPipeline& PipelineForTest() noexcept { return present_source_->Pipeline(); }
 
  private:
   DeviceContext(ID3D12Device* device, nr::SnippetConfig snippet_config, std::unique_ptr<nr::Timeline> timeline,
@@ -302,6 +316,11 @@ class DeviceContext {
   // A stage group's recording: its StageState, and for pass 1's group the status and NR's heartbeat.
   void NoteResult(Stage stage, uint32_t group, const sources::PipelineResult& result);
   void ApplyLookConfig(std::chrono::steady_clock::time_point now, uint32_t group);
+  [[nodiscard]] const sources::PersonTable* ActivePersonTable() const noexcept;
+  void SetRrObserving(bool observing);
+  void SyncRrNonObserving(bool is_wuwa_rr, ID3D12GraphicsCommandList* native_list);
+  void LogRrPersistentFailure(const RrProofResult& proof, bool depth_invalid, bool clone_failed,
+                              ID3D12Resource* rr_depth, nr::Rect depth_region, nr::Size render_size);
   std::array<std::optional<std::chrono::steady_clock::time_point>, STAGE_COUNT> last_look_recordings_;  // by stage group
 
   Microsoft::WRL::ComPtr<ID3D12Device> device_;
@@ -389,6 +408,16 @@ class DeviceContext {
   // NoteGameDeviceRemoved's text, kept apart from output_message_ (which every BeginFrame rebuilds), so the card and the latch
   // marker keep it. Status prefers it as the output problem.
   std::string game_device_removed_;
+  static constexpr uint32_t RR_FAIL_THRESHOLD = 30u;
+  const sources::PersonTable* person_table_override_for_test_ = nullptr;
+  bool rr_observing_ = false;
+  bool rr_panel_override_ = false;
+  sources::PersonDepthState rr_panel_state_ = sources::PersonDepthState::UNKNOWN;
+  uint32_t rr_consecutive_failures_ = 0u;
+  bool rr_first_success_logged_ = false;
+  std::array<bool, static_cast<size_t>(RrRejectReason::COUNT)> rr_reject_logged_{};
+  bool rr_depth_invalid_logged_ = false;
+  bool rr_clone_failed_logged_ = false;
 };
 
 }  // namespace calibra::addon

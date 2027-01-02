@@ -109,7 +109,7 @@ void Session::SetPassCount(uint32_t passes) {
   passes_limit_ = MAX_PASSES;
   // No reset: a pass that keeps running keeps its input and its history. A pass that starts running
   // (a new feature, or a kept idle one) restarts alone, through Evaluate's index >= evaluated_end.
-  if (state_ == SessionState::FAILED && enabled_ && !teardown_pending_) {
+  if (state_ == SessionState::FAILED && enabled_ && !teardown_pending_ && load_problem_ == RuntimeLoadProblem::NONE) {
     BeginLoading();
   }
 }
@@ -206,12 +206,14 @@ bool Session::FacesPaused(uint8_t stage) const {
 
 void Session::RetryNow() {
   retry_attempts_ = 0u;
-  retry_requested_ = (state_ == SessionState::FAILED && enabled_ && !device_lost_);
+  retry_requested_ = (state_ == SessionState::FAILED && enabled_ && !device_lost_ && load_problem_ == RuntimeLoadProblem::NONE);
 }
 
 void Session::BeginLoading() {
   suspended_ = false;
   message_.clear();
+  load_problem_ = RuntimeLoadProblem::NONE;
+  load_os_error_ = 0u;
   passes_limit_ = MAX_PASSES;
   for (StageState& stage : stages_) {
     stage.adapt_failed = false;
@@ -224,12 +226,23 @@ void Session::BeginLoading() {
 void Session::Load() {
   const NVSDK_NGX_Result result = host_.LoadRuntime();
   if (NVSDK_NGX_FAILED(result)) {
+    load_problem_ = host_.LastLoadProblem();
+    load_os_error_ = host_.LastLoadOsError();
     state_ = SessionState::FAILED;
+    if (load_problem_ != RuntimeLoadProblem::NONE) {
+      message_ = std::format("NR runtime load blocked (problem {}, os {}): {:#010x}",
+                             static_cast<uint32_t>(load_problem_), load_os_error_, static_cast<uint32_t>(result));
+      Log(LogLevel::ERR, message_);
+      failed_at_.reset();
+      return;
+    }
     message_ = std::format("NR runtime failed to load: {:#010x}", static_cast<uint32_t>(result));
     Log(LogLevel::ERR, message_);
     failed_at_ = host_.Now();
     return;
   }
+  load_problem_ = RuntimeLoadProblem::NONE;
+  load_os_error_ = 0u;
   runtime_loaded_ = true;
   create_failed_ = false;  // A load that works ends the creation failure
   consecutive_failures_ = 0u;
@@ -323,6 +336,8 @@ void Session::Tick() {
       }
       break;
     case SessionState::FAILED: {
+      // Permanent file problems never auto-retry; only a manual re-enable or restart tries again.
+      if (load_problem_ != RuntimeLoadProblem::NONE) break;
       // Retry now, or the next automatic retry, once the failed teardown has finished. Always through
       // BeginLoading, so a retry starts exactly like a fresh enable.
       const bool automatic_due = (config_.auto_retry && failed_at_.has_value() && retry_attempts_ < RETRY_DELAYS.size()
@@ -689,7 +704,8 @@ void Session::NoteFrameSize(uint8_t stage_index, Size size) {
   if (!size.Empty()) {
     stage.resume_size = size;
   }
-  if (state_ == SessionState::FAILED && enabled_ && !teardown_pending_ && !runtime_loaded_ && !size.Empty()) {
+  if (state_ == SessionState::FAILED && enabled_ && !teardown_pending_ && !runtime_loaded_ && !size.Empty()
+      && load_problem_ == RuntimeLoadProblem::NONE) {
     // Retry only on a real change from a known size: an empty last_size means
     // no size has been recorded yet, not that the size just "changed".
     if (stage.last_size.Empty()) {
@@ -839,7 +855,7 @@ EvaluateResult Session::Evaluate(ID3D12GraphicsCommandList* list, const PassChai
         .motion = (scaled ? layer.motion : inputs.motion),
         .motion_scale_x = (scaled ? layer.motion_scale_x : inputs.motion_scale_x),
         .motion_scale_y = (scaled ? layer.motion_scale_y : inputs.motion_scale_y),
-        .control_mask = inputs.control_mask,
+        .control_mask = (scaled ? layer.control_mask : inputs.control_mask),
         .backbuffer = inputs.backbuffer,
         .ui = inputs.ui,
         .ui_alpha = inputs.ui_alpha,
@@ -1031,6 +1047,8 @@ SessionStatus Session::Status() const {
   status.suspended = suspended_;
   status.create_failed = create_failed_;
   status.create_result = (create_failed_ ? create_result_ : 0u);
+  status.load_problem = load_problem_;
+  status.load_os_error = load_os_error_;
   status.group_count = group_count_;
   for (uint32_t group_index = 0u; group_index < group_count_; ++group_index) {
     const StageSlice& group = groups_[group_index];
@@ -1058,7 +1076,7 @@ SessionStatus Session::Status() const {
   if (state_ == SessionState::GRACE) {
     status.grace_remaining = std::max(std::chrono::duration_cast<std::chrono::milliseconds>(config_.grace - grace_elapsed_), std::chrono::milliseconds(0));
   }
-  if (state_ == SessionState::FAILED && enabled_ && config_.auto_retry && failed_at_) {
+  if (state_ == SessionState::FAILED && enabled_ && config_.auto_retry && failed_at_ && load_problem_ == RuntimeLoadProblem::NONE) {
     if (retry_attempts_ < RETRY_DELAYS.size()) {
       const auto elapsed = std::max(std::chrono::duration_cast<std::chrono::milliseconds>(host_.Now() - *failed_at_),
                                     std::chrono::milliseconds(0));

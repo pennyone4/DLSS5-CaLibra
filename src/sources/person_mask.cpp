@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <memory>
 #include <utility>
 
 #include "color/shader_constants.hpp"
@@ -212,6 +213,23 @@ DepthFormatInfo ResolveDepthFormat(DXGI_FORMAT resource_format) noexcept {
   }
 }
 
+PersonDepthState ObservePersonDepth(ID3D12Resource* depth, nr::Rect region) noexcept {
+  if (depth == nullptr) return PersonDepthState::UNAVAILABLE;
+  const auto desc = depth->GetDesc();
+  const auto format = ResolveDepthFormat(desc.Format);
+  if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1u ||
+      (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0u ||
+      format.depth_srv == DXGI_FORMAT_UNKNOWN) return PersonDepthState::UNAVAILABLE;
+  if (region.width == 0u || region.height == 0u) {
+    region = {0u, 0u, static_cast<uint32_t>(desc.Width), desc.Height};
+  }
+  if (region.width < 16u || region.height < 16u ||
+      uint64_t{region.x} + region.width > desc.Width || uint64_t{region.y} + region.height > desc.Height) {
+    return PersonDepthState::UNAVAILABLE;
+  }
+  return format.has_stencil ? PersonDepthState::HAS_STENCIL : PersonDepthState::NO_STENCIL;
+}
+
 PersonMask::PersonMask(ID3D12Device* device, nr::Timeline& timeline)
     : device_(device), timeline_(timeline) {}
 
@@ -223,219 +241,241 @@ PersonMask::~PersonMask() {
   RetireSurfaces();
 }
 
-bool PersonMask::EnsureReady(nr::Size init_depth, nr::Size init_canvas, bool table) {
-  const BuildState state = build_state_.load(std::memory_order_acquire);
-  if (state == BuildState::READY) return true;
-  if (state != BuildState::UNSTARTED || device_ == nullptr) return false;
-  build_state_.store(BuildState::BUILDING, std::memory_order_relaxed);
-  try {
-    build_worker_ = std::thread([this, device = device_, init_depth, init_canvas, table]() {
-      const D3D12_DESCRIPTOR_RANGE ranges[] = {
-          {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, .NumDescriptors = SRV_COUNT, .BaseShaderRegister = 0u,
-           .RegisterSpace = 0u, .OffsetInDescriptorsFromTableStart = 0u},
-          {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV, .NumDescriptors = UAV_COUNT, .BaseShaderRegister = 0u,
-           .RegisterSpace = 0u, .OffsetInDescriptorsFromTableStart = SRV_COUNT},
-      };
-      D3D12_ROOT_PARAMETER params[2] = {};
-      params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-      params[0].Constants = {.ShaderRegister = 0u, .RegisterSpace = 0u, .Num32BitValues = ROOT_CONSTANTS};
-      params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-      params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-      params[1].DescriptorTable = {.NumDescriptorRanges = 2u, .pDescriptorRanges = ranges};
-      params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+PersonBuildStatus PersonMask::BuildStatus(bool core_only) const noexcept {
+  if (core_only && IsReady()) return PersonBuildStatus::READY;
+  switch (build_state_.load(std::memory_order_acquire)) {
+    case BuildState::UNSTARTED: return PersonBuildStatus::IDLE;
+    case BuildState::BUILDING: return PersonBuildStatus::BUILDING;
+    case BuildState::READY: return PersonBuildStatus::READY;
+    case BuildState::FAILED:
+      return build_attempts_ >= MAX_BUILD_ATTEMPTS ? PersonBuildStatus::FAILED : PersonBuildStatus::BUILDING;
+  }
+  return PersonBuildStatus::IDLE;
+}
 
-      const D3D12_STATIC_SAMPLER_DESC linear_clamp = {
-          .Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR,
-          .AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-          .AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-          .AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-          .MipLODBias = 0.f,
-          .MaxAnisotropy = 1u,
-          .ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER,
-          .BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
-          .MinLOD = 0.f,
-          .MaxLOD = D3D12_FLOAT32_MAX,
-          .ShaderRegister = 0u,
-          .RegisterSpace = 0u,
-          .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL,
-      };
-      const D3D12_ROOT_SIGNATURE_DESC sig_desc = {
-          .NumParameters = 2u, .pParameters = params, .NumStaticSamplers = 1u,
-          .pStaticSamplers = &linear_clamp, .Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE,
-      };
-      Microsoft::WRL::ComPtr<ID3DBlob> blob;
-      Microsoft::WRL::ComPtr<ID3DBlob> err;
-      if (FAILED(D3D12SerializeRootSignature(&sig_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err))) {
-        nr::Log(nr::LogLevel::WARN, "PersonMask: failed to serialize root signature");
-        build_state_.store(BuildState::FAILED, std::memory_order_release);
+void PersonMask::ResetFailedBuild() noexcept {
+  build_attempts_ = 0u;
+  if (build_state_.load(std::memory_order_acquire) == BuildState::FAILED) {
+    build_state_.store(BuildState::UNSTARTED, std::memory_order_release);
+  }
+}
+
+bool PersonMask::EnsureReady(nr::Size init_depth, nr::Size init_canvas, bool table) {
+  if (IsReady() && (table || legacy_ready_.load(std::memory_order_acquire))) return true;
+  const BuildState state = build_state_.load(std::memory_order_acquire);
+  if (state == BuildState::BUILDING || device_ == nullptr) return false;
+  // Read readiness again after acquiring the completion published by the worker.
+  if (state == BuildState::READY && (table || legacy_ready_.load(std::memory_order_acquire))) return true;
+  if (state == BuildState::FAILED &&
+      (build_attempts_ >= MAX_BUILD_ATTEMPTS ||
+       std::chrono::steady_clock::now() - build_failed_at_ < build_cooldown_)) return false;
+  if (build_worker_.joinable()) build_worker_.join();
+  const bool build_core = !IsReady();
+  if (state == BuildState::READY) build_attempts_ = 0u;
+  const bool inject_failure = fail_builds_for_test_ != 0u;
+  if (inject_failure) --fail_builds_for_test_;
+  ++build_attempts_;
+  build_state_.store(BuildState::BUILDING, std::memory_order_release);
+  const auto fail = [this](std::string_view name, HRESULT hr) {
+    nr::Logf(nr::LogLevel::WARN, "PersonMask: {} failed (HRESULT 0x{:08X})", name, static_cast<uint32_t>(hr));
+    build_failed_at_ = std::chrono::steady_clock::now();
+    build_state_.store(BuildState::FAILED, std::memory_order_release);
+  };
+  try {
+    build_worker_ = std::thread([this, device = device_, init_depth, init_canvas, table, build_core, inject_failure, fail]() {
+      if (inject_failure) {
+        fail("keep_reduce (test)", E_FAIL);
         return;
       }
       Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
-      if (FAILED(device->CreateRootSignature(0u, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)))) {
-        nr::Log(nr::LogLevel::WARN, "PersonMask: failed to create root signature");
-        build_state_.store(BuildState::FAILED, std::memory_order_release);
-        return;
-      }
-      const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {
-          .Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-          .NumDescriptors = RING_SLOTS * DESCRIPTORS_PER_SLOT,
-          .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-          .NodeMask = 0u,
-      };
       Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
-      if (FAILED(device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&heap)))) {
-        nr::Log(nr::LogLevel::WARN, "PersonMask: failed to create descriptor heap");
-        build_state_.store(BuildState::FAILED, std::memory_order_release);
-        return;
-      }
-      heap->SetName(L"CaLibra person descriptors");
-
-      auto make_pso = [&](const void* code, size_t bytes, Microsoft::WRL::ComPtr<ID3D12PipelineState>& out) -> bool {
-        const D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {
-            .pRootSignature = root.Get(),
-            .CS = {.pShaderBytecode = code, .BytecodeLength = bytes},
+      if (build_core) {
+        const D3D12_DESCRIPTOR_RANGE ranges[] = {
+            {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV, .NumDescriptors = SRV_COUNT, .BaseShaderRegister = 0u,
+             .RegisterSpace = 0u, .OffsetInDescriptorsFromTableStart = 0u},
+            {.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV, .NumDescriptors = UAV_COUNT, .BaseShaderRegister = 0u,
+             .RegisterSpace = 0u, .OffsetInDescriptorsFromTableStart = SRV_COUNT},
         };
-        return SUCCEEDED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&out)));
-      };
+        D3D12_ROOT_PARAMETER params[2] = {};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[0].Constants = {.ShaderRegister = 0u, .RegisterSpace = 0u, .Num32BitValues = ROOT_CONSTANTS};
+        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[1].DescriptorTable = {.NumDescriptorRanges = 2u, .pDescriptorRanges = ranges};
+        params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
-      const D3D12_INDIRECT_ARGUMENT_DESC ind_arg = {.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH};
-      const D3D12_COMMAND_SIGNATURE_DESC cmd_sig_desc = {
-          .ByteStride = sizeof(D3D12_DISPATCH_ARGUMENTS),
-          .NumArgumentDescs = 1u,
-          .pArgumentDescs = &ind_arg,
-          .NodeMask = 0u,
-      };
+        const D3D12_STATIC_SAMPLER_DESC linear_clamp = {
+            .Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            .AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            .AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            .AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            .MipLODBias = 0.f,
+            .MaxAnisotropy = 1u,
+            .ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER,
+            .BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
+            .MinLOD = 0.f,
+            .MaxLOD = D3D12_FLOAT32_MAX,
+            .ShaderRegister = 0u,
+            .RegisterSpace = 0u,
+            .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL,
+        };
+        const D3D12_ROOT_SIGNATURE_DESC sig_desc = {
+            .NumParameters = 2u, .pParameters = params, .NumStaticSamplers = 1u,
+            .pStaticSamplers = &linear_clamp, .Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
+        Microsoft::WRL::ComPtr<ID3DBlob> blob;
+        Microsoft::WRL::ComPtr<ID3DBlob> err;
+        if (const HRESULT hr = D3D12SerializeRootSignature(&sig_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err); FAILED(hr)) {
+          fail("serialize root signature", hr);
+          return;
+        }
+        if (const HRESULT hr = device->CreateRootSignature(0u, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                                           IID_PPV_ARGS(&root)); FAILED(hr)) {
+          fail("create root signature", hr);
+          return;
+        }
+        const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {
+            .Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            .NumDescriptors = RING_SLOTS * DESCRIPTORS_PER_SLOT,
+            .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            .NodeMask = 0u,
+        };
+        if (const HRESULT hr = device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&heap)); FAILED(hr)) {
+          fail("create descriptor heap", hr);
+          return;
+        }
+        heap->SetName(L"CaLibra person descriptors");
+      } else {
+        root = root_signature_;
+      }
+
       Microsoft::WRL::ComPtr<ID3D12CommandSignature> dispatch_sig;
-      if (FAILED(device->CreateCommandSignature(&cmd_sig_desc, nullptr, IID_PPV_ARGS(&dispatch_sig)))) {
-        nr::Log(nr::LogLevel::WARN, "PersonMask: failed to create indirect dispatch command signature");
-        build_state_.store(BuildState::FAILED, std::memory_order_release);
-        return;
-      }
-
-      Microsoft::WRL::ComPtr<ID3D12PipelineState> tiles, solve, paint, k_red, k_sum, k_app, k_rst, show;
-      Microsoft::WRL::ComPtr<ID3D12PipelineState> cap_copy, amount, back;
-      Microsoft::WRL::ComPtr<ID3D12PipelineState> tbl_mask, tbl_pack, tbl_reduce, tbl_near, tbl_apply;
-      Microsoft::WRL::ComPtr<ID3D12PipelineState> ad_pick, ad_enclose;
-      Microsoft::WRL::ComPtr<ID3D12PipelineState> steady, skip, fetch, sample, fit_build, fit_solve, noise;
-      Microsoft::WRL::ComPtr<ID3D12PipelineState> carry, score, blur, choose;
-      Microsoft::WRL::ComPtr<ID3D12PipelineState> join, region, finish, track_state, stand_solve, stand_paint;
-      if (!make_pso(g_person_tiles_cs, sizeof(g_person_tiles_cs), tiles) ||
-          !make_pso(g_person_solve_cs, sizeof(g_person_solve_cs), solve) ||
-          !make_pso(g_person_paint_cs, sizeof(g_person_paint_cs), paint) ||
-          !make_pso(g_person_keep_reduce_cs, sizeof(g_person_keep_reduce_cs), k_red) ||
-          !make_pso(g_person_keep_sum_cs, sizeof(g_person_keep_sum_cs), k_sum) ||
-          !make_pso(g_person_amount_cs, sizeof(g_person_amount_cs), amount) ||
-          !make_pso(g_person_back_cs, sizeof(g_person_back_cs), back) ||
-          !make_pso(g_person_keep_apply_cs, sizeof(g_person_keep_apply_cs), k_app) ||
-          !make_pso(g_person_keep_restore_cs, sizeof(g_person_keep_restore_cs), k_rst) ||
-          !make_pso(g_person_show_cs, sizeof(g_person_show_cs), show) ||
-          !make_pso(g_person_table_mask_cs, sizeof(g_person_table_mask_cs), tbl_mask) ||
-          !make_pso(g_person_table_pack_cs, sizeof(g_person_table_pack_cs), tbl_pack) ||
-          !make_pso(g_person_table_reduce_cs, sizeof(g_person_table_reduce_cs), tbl_reduce) ||
-          !make_pso(g_person_table_near_cs, sizeof(g_person_table_near_cs), tbl_near) ||
-          !make_pso(g_person_table_apply_cs, sizeof(g_person_table_apply_cs), tbl_apply) ||
-          !make_pso(g_person_adapt_pick_cs, sizeof(g_person_adapt_pick_cs), ad_pick) ||
-          !make_pso(g_person_adapt_enclose_cs, sizeof(g_person_adapt_enclose_cs), ad_enclose) ||
-          !make_pso(g_person_capture_copy_cs, sizeof(g_person_capture_copy_cs), cap_copy) ||
-          !make_pso(g_person_steady_cs, sizeof(g_person_steady_cs), steady) ||
-          !make_pso(g_person_skip_cs, sizeof(g_person_skip_cs), skip) ||
-          !make_pso(g_person_core_bins_cs, sizeof(g_person_core_bins_cs), fetch) ||
-          !make_pso(g_person_sample_cs, sizeof(g_person_sample_cs), sample) ||
-          !make_pso(g_person_fit_build_cs, sizeof(g_person_fit_build_cs), fit_build) ||
-          !make_pso(g_person_fit_solve_cs, sizeof(g_person_fit_solve_cs), fit_solve) ||
-          !make_pso(g_person_noise_cs, sizeof(g_person_noise_cs), noise) ||
-          !make_pso(g_person_carry_cs, sizeof(g_person_carry_cs), carry) ||
-          !make_pso(g_person_score_cs, sizeof(g_person_score_cs), score) ||
-          !make_pso(g_person_blur_cs, sizeof(g_person_blur_cs), blur) ||
-          !make_pso(g_person_choose_cs, sizeof(g_person_choose_cs), choose) ||
-          !make_pso(g_person_join_cs, sizeof(g_person_join_cs), join) ||
-          !make_pso(g_person_region_cs, sizeof(g_person_region_cs), region) ||
-          !make_pso(g_person_finish_cs, sizeof(g_person_finish_cs), finish) ||
-          !make_pso(g_person_track_state_cs, sizeof(g_person_track_state_cs), track_state) ||
-          !make_pso(g_person_stand_solve_cs, sizeof(g_person_stand_solve_cs), stand_solve) ||
-          !make_pso(g_person_stand_paint_cs, sizeof(g_person_stand_paint_cs), stand_paint)) {
-        nr::Log(nr::LogLevel::WARN, "PersonMask: failed to create one or more compute pipelines");
-        build_state_.store(BuildState::FAILED, std::memory_order_release);
-        return;
-      }
-
-      root_signature_ = std::move(root);
-      dispatch_sig_ = std::move(dispatch_sig);
-      shader_heap_ = std::move(heap);
-      descriptor_size_ = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-      // Pre-initialize all table slots to valid null descriptors on the background thread so
-      // WriteTable only writes active views on the render thread.
-      for (uint32_t slot = 0u; slot < RING_SLOTS; ++slot) {
-        for (uint32_t tbl = 0u; tbl < TABLES_PER_SLOT; ++tbl) {
-          const uint32_t base = slot * DESCRIPTORS_PER_SLOT + tbl * TABLE_SIZE;
-          for (uint32_t i = 0u; i < SRV_COUNT; ++i) {
-            WriteShaderResource(base + i, View{nullptr, DXGI_FORMAT_R32_FLOAT, 0u});
-          }
-          for (uint32_t i = 0u; i < UAV_COUNT; ++i) {
-            WriteUnorderedAccess(base + SRV_COUNT + i, nullptr, DXGI_FORMAT_R32_FLOAT);
-          }
+      if (!table) {
+        const D3D12_INDIRECT_ARGUMENT_DESC ind_arg = {.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH};
+        const D3D12_COMMAND_SIGNATURE_DESC desc = {
+            .ByteStride = sizeof(D3D12_DISPATCH_ARGUMENTS),
+            .NumArgumentDescs = 1u,
+            .pArgumentDescs = &ind_arg,
+        };
+        if (const HRESULT hr = device->CreateCommandSignature(&desc, nullptr, IID_PPV_ARGS(&dispatch_sig)); FAILED(hr)) {
+          fail("create indirect dispatch command signature", hr);
+          return;
         }
       }
-      tiles_pso_ = std::move(tiles);
-      solve_pso_ = std::move(solve);
-      paint_pso_ = std::move(paint);
-      keep_reduce_pso_ = std::move(k_red);
-      keep_sum_pso_ = std::move(k_sum);
-      keep_apply_pso_ = std::move(k_app);
-      amount_pso_ = std::move(amount);
-      background_pso_ = std::move(back);
-      keep_restore_pso_ = std::move(k_rst);
-      show_pso_ = std::move(show);
-      table_mask_pso_ = std::move(tbl_mask);
-      table_pack_pso_ = std::move(tbl_pack);
-      table_reduce_pso_ = std::move(tbl_reduce);
-      table_near_pso_ = std::move(tbl_near);
-      table_apply_pso_ = std::move(tbl_apply);
-      adapt_pick_pso_ = std::move(ad_pick);
-      adapt_enclose_pso_ = std::move(ad_enclose);
-      capture_copy_pso_ = std::move(cap_copy);
-      steady_pso_ = std::move(steady);
-      skip_pso_ = std::move(skip);
-      fetch_pso_ = std::move(fetch);
-      sample_pso_ = std::move(sample);
-      fit_build_pso_ = std::move(fit_build);
-      fit_solve_pso_ = std::move(fit_solve);
-      noise_pso_ = std::move(noise);
-      carry_pso_ = std::move(carry);
-      score_pso_ = std::move(score);
-      blur_pso_ = std::move(blur);
-      choose_pso_ = std::move(choose);
-      join_pso_ = std::move(join);
-      region_pso_ = std::move(region);
-      finish_pso_ = std::move(finish);
-      track_state_pso_ = std::move(track_state);
-      stand_solve_pso_ = std::move(stand_solve);
-      stand_paint_pso_ = std::move(stand_paint);
-      // Pre-allocate initial textures off the render thread so the first ready frame never stalls.
-      if (!init_depth.Empty() && !table) {
-        static_cast<void>(EnsureDepthSurfaces(init_depth));
-        static_cast<void>(EnsureTrackSurfaces(init_depth));
+
+      using Pso = Microsoft::WRL::ComPtr<ID3D12PipelineState>;
+      struct PsoSpec {
+        std::string_view name;
+        D3D12_SHADER_BYTECODE shader;
+        Pso* output;
+      };
+      // std::addressof, never &: ComPtr's & releases the pipeline it points at, and an upgrade build runs while the render thread
+      // still dispatches the core ones.
+      const PsoSpec core[] = {
+          {"keep_reduce", {g_person_keep_reduce_cs, sizeof(g_person_keep_reduce_cs)}, std::addressof(keep_reduce_pso_)},
+          {"keep_sum", {g_person_keep_sum_cs, sizeof(g_person_keep_sum_cs)}, std::addressof(keep_sum_pso_)},
+          {"amount", {g_person_amount_cs, sizeof(g_person_amount_cs)}, std::addressof(amount_pso_)},
+          {"back", {g_person_back_cs, sizeof(g_person_back_cs)}, std::addressof(background_pso_)},
+          {"keep_apply", {g_person_keep_apply_cs, sizeof(g_person_keep_apply_cs)}, std::addressof(keep_apply_pso_)},
+          {"keep_restore", {g_person_keep_restore_cs, sizeof(g_person_keep_restore_cs)}, std::addressof(keep_restore_pso_)},
+          {"show", {g_person_show_cs, sizeof(g_person_show_cs)}, std::addressof(show_pso_)},
+          {"table_mask", {g_person_table_mask_cs, sizeof(g_person_table_mask_cs)}, std::addressof(table_mask_pso_)},
+          {"table_pack", {g_person_table_pack_cs, sizeof(g_person_table_pack_cs)}, std::addressof(table_pack_pso_)},
+          {"table_reduce", {g_person_table_reduce_cs, sizeof(g_person_table_reduce_cs)}, std::addressof(table_reduce_pso_)},
+          {"table_near", {g_person_table_near_cs, sizeof(g_person_table_near_cs)}, std::addressof(table_near_pso_)},
+          {"table_apply", {g_person_table_apply_cs, sizeof(g_person_table_apply_cs)}, std::addressof(table_apply_pso_)},
+          {"adapt_pick", {g_person_adapt_pick_cs, sizeof(g_person_adapt_pick_cs)}, std::addressof(adapt_pick_pso_)},
+          {"adapt_enclose", {g_person_adapt_enclose_cs, sizeof(g_person_adapt_enclose_cs)}, std::addressof(adapt_enclose_pso_)},
+          {"capture_copy", {g_person_capture_copy_cs, sizeof(g_person_capture_copy_cs)}, std::addressof(capture_copy_pso_)},
+      };
+      const PsoSpec legacy[] = {
+          {"tiles", {g_person_tiles_cs, sizeof(g_person_tiles_cs)}, std::addressof(tiles_pso_)},
+          {"solve", {g_person_solve_cs, sizeof(g_person_solve_cs)}, std::addressof(solve_pso_)},
+          {"paint", {g_person_paint_cs, sizeof(g_person_paint_cs)}, std::addressof(paint_pso_)},
+          {"steady", {g_person_steady_cs, sizeof(g_person_steady_cs)}, std::addressof(steady_pso_)},
+          {"skip", {g_person_skip_cs, sizeof(g_person_skip_cs)}, std::addressof(skip_pso_)},
+          {"core_bins", {g_person_core_bins_cs, sizeof(g_person_core_bins_cs)}, std::addressof(fetch_pso_)},
+          {"sample", {g_person_sample_cs, sizeof(g_person_sample_cs)}, std::addressof(sample_pso_)},
+          {"fit_build", {g_person_fit_build_cs, sizeof(g_person_fit_build_cs)}, std::addressof(fit_build_pso_)},
+          {"fit_solve", {g_person_fit_solve_cs, sizeof(g_person_fit_solve_cs)}, std::addressof(fit_solve_pso_)},
+          {"noise", {g_person_noise_cs, sizeof(g_person_noise_cs)}, std::addressof(noise_pso_)},
+          {"carry", {g_person_carry_cs, sizeof(g_person_carry_cs)}, std::addressof(carry_pso_)},
+          {"score", {g_person_score_cs, sizeof(g_person_score_cs)}, std::addressof(score_pso_)},
+          {"blur", {g_person_blur_cs, sizeof(g_person_blur_cs)}, std::addressof(blur_pso_)},
+          {"choose", {g_person_choose_cs, sizeof(g_person_choose_cs)}, std::addressof(choose_pso_)},
+          {"join", {g_person_join_cs, sizeof(g_person_join_cs)}, std::addressof(join_pso_)},
+          {"region", {g_person_region_cs, sizeof(g_person_region_cs)}, std::addressof(region_pso_)},
+          {"finish", {g_person_finish_cs, sizeof(g_person_finish_cs)}, std::addressof(finish_pso_)},
+          {"track_state", {g_person_track_state_cs, sizeof(g_person_track_state_cs)}, std::addressof(track_state_pso_)},
+          {"stand_solve", {g_person_stand_solve_cs, sizeof(g_person_stand_solve_cs)}, std::addressof(stand_solve_pso_)},
+          {"stand_paint", {g_person_stand_paint_cs, sizeof(g_person_stand_paint_cs)}, std::addressof(stand_paint_pso_)},
+      };
+
+      Pso core_psos[std::size(core)];
+      Pso legacy_psos[std::size(legacy)];
+      const auto make_psos = [&](std::span<const PsoSpec> specs, std::span<Pso> output) {
+        for (size_t i = 0; i < specs.size(); ++i) {
+          const D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {.pRootSignature = root.Get(), .CS = specs[i].shader};
+          if (const HRESULT hr = device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&output[i])); FAILED(hr)) {
+            fail(specs[i].name, hr);
+            return false;
+          }
+        }
+        return true;
+      };
+      if ((build_core && !make_psos(core, core_psos)) || (!table && !make_psos(legacy, legacy_psos))) return;
+
+      if (build_core) {
+        for (size_t i = 0; i < std::size(core); ++i) *core[i].output = std::move(core_psos[i]);
       }
-      if (!init_canvas.Empty()) {
-        static_cast<void>(EnsureCanvasSurfaces(init_canvas, table));
-        if (table && !init_depth.Empty()) static_cast<void>(EnsureTableMaskSurfaces(init_depth, init_canvas));
-        static_cast<void>(EnsureKeepSurfaces(init_canvas));
+      if (!table) {
+        for (size_t i = 0; i < std::size(legacy); ++i) *legacy[i].output = std::move(legacy_psos[i]);
+      }
+
+      // Publish only after the requested pipeline group is complete. An upgrade only touches legacy PSOs.
+      if (build_core) {
+        root_signature_ = std::move(root);
+        shader_heap_ = std::move(heap);
+        descriptor_size_ = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        // Pre-initialize all table slots so the render thread only writes active views.
+        for (uint32_t slot = 0u; slot < RING_SLOTS; ++slot) {
+          for (uint32_t tbl = 0u; tbl < TABLES_PER_SLOT; ++tbl) {
+            const uint32_t base = slot * DESCRIPTORS_PER_SLOT + tbl * TABLE_SIZE;
+            for (uint32_t i = 0u; i < SRV_COUNT; ++i) {
+              WriteShaderResource(base + i, View{nullptr, DXGI_FORMAT_R32_FLOAT, 0u});
+            }
+            for (uint32_t i = 0u; i < UAV_COUNT; ++i) {
+              WriteUnorderedAccess(base + SRV_COUNT + i, nullptr, DXGI_FORMAT_R32_FLOAT);
+            }
+          }
+        }
+        if (!init_depth.Empty() && !table) {
+          static_cast<void>(EnsureDepthSurfaces(init_depth));
+          static_cast<void>(EnsureTrackSurfaces(init_depth));
+        }
+        if (!init_canvas.Empty()) {
+          static_cast<void>(EnsureCanvasSurfaces(init_canvas, table));
+          if (table && !init_depth.Empty()) static_cast<void>(EnsureTableMaskSurfaces(init_depth, init_canvas));
+          static_cast<void>(EnsureKeepSurfaces(init_canvas));
+        }
+        core_ready_.store(true, std::memory_order_release);
+      }
+      if (!table) {
+        dispatch_sig_ = std::move(dispatch_sig);
+        legacy_ready_.store(true, std::memory_order_release);
       }
       build_state_.store(BuildState::READY, std::memory_order_release);
     });
   } catch (...) {
-    nr::Log(nr::LogLevel::WARN, "PersonMask: failed to start background pipeline build thread");
-    build_state_.store(BuildState::FAILED, std::memory_order_release);
+    fail("start background pipeline build thread", E_FAIL);
   }
   return false;
 }
 
 bool PersonMask::WaitReadyForTest(nr::Size init_depth, nr::Size init_canvas, bool table) {
   static_cast<void>(EnsureReady(init_depth, init_canvas, table));
-  if (build_worker_.joinable()) {
-    build_worker_.join();
-  }
-  return IsReady();
+  if (build_worker_.joinable()) build_worker_.join();
+  return IsReady() && (table || legacy_ready_.load(std::memory_order_acquire));
 }
 
 PersonMask::Texture PersonMask::CreateTexture(nr::Size size, DXGI_FORMAT format, const wchar_t* name) {
@@ -587,8 +627,7 @@ void PersonMask::RetireCaptureSurfaces() {
   capture_bytes_ = 0u;
 }
 
-void PersonMask::RetireSurfaces() {
-  if (!IsReady()) return;
+void PersonMask::RetireMaskSurfaces() {
   active_table_ = nullptr;
   active_adapt_ = false;
   RetireMany();
@@ -597,6 +636,11 @@ void PersonMask::RetireSurfaces() {
   RetireCanvasSurfaces();
   RetireKeepSurfaces();
   RetireTableMaskSurfaces();
+}
+
+void PersonMask::RetireSurfaces() {
+  if (!IsReady()) return;
+  RetireMaskSurfaces();
   RetireCaptureSurfaces();
 }
 
@@ -1420,17 +1464,16 @@ void PersonMask::RecordMany(ID3D12GraphicsCommandList* list, uint32_t slot, cons
 
 ID3D12Resource* PersonMask::RecordMask(ID3D12GraphicsCommandList* list, uint32_t slot, const PersonMaskParams& params) {
   if (list == nullptr || slot >= RING_SLOTS || params.canvas.Empty()) return nullptr;
-  nr::Size init_depth = {params.depth_region.width, params.depth_region.height};
+  if (IsReady()) {
+    active_table_ = nullptr;
+    active_adapt_ = false;
+    many_active_ = false;
+    span_active_ = false;
+  }
   const D3D12_RESOURCE_DESC ddesc = params.depth ? params.depth->GetDesc() : D3D12_RESOURCE_DESC{};
-  if (init_depth.Empty()) init_depth = {static_cast<uint32_t>(ddesc.Width), ddesc.Height};
   const DepthFormatInfo fmt = ResolveDepthFormat(ddesc.Format);
-  const bool use_table = params.table != nullptr && params.mode == 2u && fmt.has_stencil;
-  const bool use_adapt = params.table == nullptr && !params.user_ids.Empty();
-  if (!EnsureReady(init_depth, params.canvas, use_table || use_adapt)) return nullptr;
-  active_table_ = nullptr;
-  active_adapt_ = false;
-  many_active_ = false;
-  span_active_ = false;
+  const bool wants_table = params.table != nullptr && params.mode == 2u;
+  const bool wants_adapt = params.table == nullptr && !params.user_ids.Empty();
 
   auto log_once = [&](std::string msg) {
     if (last_error_logged_ != msg) {
@@ -1473,7 +1516,17 @@ ID3D12Resource* PersonMask::RecordMask(ID3D12GraphicsCommandList* list, uint32_t
     return nullptr;
   }
   const nr::Size depth_size = {rect.width, rect.height};
-  if (use_table) {
+  if ((wants_table || wants_adapt) && !fmt.has_stencil) {
+    NoteSkipped();
+    if (IsReady()) RetireMaskSurfaces();
+    if (!no_stencil_logged_) {
+      nr::Logf(nr::LogLevel::INFO, "PersonMask: depth {} has no stencil channel, person mask unavailable", fmt.name);
+      no_stencil_logged_ = true;
+    }
+    return nullptr;
+  }
+  if (!EnsureReady(depth_size, params.canvas, wants_table || wants_adapt)) return nullptr;
+  if (wants_table) {
     RetireMany();
     if (track_heap_ || depth_heap_) {
       RetireTrackSurfaces();
@@ -1481,15 +1534,11 @@ ID3D12Resource* PersonMask::RecordMask(ID3D12GraphicsCommandList* list, uint32_t
     }
     return RecordTableMask(list, slot, params, fmt, rect);
   }
-  if (use_adapt) {
+  if (wants_adapt) {
     RetireMany();
     if (track_heap_ || depth_heap_) {
       RetireTrackSurfaces();
       RetireDepthSurfaces();
-    }
-    if (!fmt.has_stencil) {
-      NoteSkipped();
-      return nullptr;
     }
     return RecordAdaptMask(list, slot, params, fmt, rect);
   }
@@ -2297,7 +2346,8 @@ bool PersonMask::RecordShow(ID3D12GraphicsCommandList* list, uint32_t slot, cons
 PersonCaptureCopyResult PersonMask::RecordCaptureCopy(ID3D12GraphicsCommandList* list, uint32_t slot,
                                                       ID3D12Resource* depth, nr::Rect depth_region, nr::Mark mark) {
   PersonCaptureCopyResult res{};
-  if (list == nullptr || slot >= RING_SLOTS || depth == nullptr || !EnsureReady()) return res;
+  // The copy is a core pipeline: the fixed table's build is enough, and asking for more would start an upgrade for nothing.
+  if (list == nullptr || slot >= RING_SLOTS || depth == nullptr || !EnsureReady({}, {}, true)) return res;
   const D3D12_RESOURCE_DESC desc = depth->GetDesc();
   if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1u) return res;
   if ((desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) return res;

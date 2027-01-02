@@ -9,6 +9,7 @@
 #include <vulkan/vulkan.h>
 
 #include "nr/ngx.hpp"
+#include "nr/session_status.hpp"
 
 namespace calibra::nr {
 inline constexpr uint64_t APPLICATION_ID = 0x876232cULL;
@@ -74,6 +75,9 @@ enum class SnippetApi : uint8_t {
   VULKAN,
 };
 
+// Pure: classifies a Win32 LoadLibraryW failure code into a permanent file problem or NONE (retryable).
+[[nodiscard]] RuntimeLoadProblem ClassifyLoadLibraryError(uint32_t os_error) noexcept;
+
 class Snippet {
  public:
   Snippet() = default;
@@ -123,6 +127,8 @@ class Snippet {
   [[nodiscard]] const std::filesystem::path& CorePath() const { return core_path_; }
   [[nodiscard]] bool CoreInitializedByCalibra() const { return core_initialized_by_calibra_; }
   [[nodiscard]] bool LegacyRuntime() const { return legacy_runtime_; }
+  [[nodiscard]] RuntimeLoadProblem LastLoadProblem() const { return last_load_problem_; }
+  [[nodiscard]] uint32_t LastLoadOsError() const { return last_load_os_error_; }
 
  private:
   bool AttachCore(ID3D12Device* device);
@@ -136,6 +142,8 @@ class Snippet {
   SnippetApi api_ = SnippetApi::NONE;
   bool abandoned_ = false;  // Abandon() ran: this instance refuses to Load() again
   bool legacy_runtime_ = false;
+  RuntimeLoadProblem last_load_problem_ = RuntimeLoadProblem::NONE;  // Kept across Unload() so failed BindVulkan preserves the cause.
+  uint32_t last_load_os_error_ = 0u;
   HMODULE module_ = nullptr;
   ID3D12Device* device_ = nullptr;
   VkDevice vk_device_ = VK_NULL_HANDLE;

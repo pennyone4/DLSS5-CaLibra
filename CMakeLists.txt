@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.23)
-project(calibra VERSION 1.0.0 LANGUAGES C CXX)
+project(calibra VERSION 1.0.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -146,7 +146,7 @@ set(CALIBRA_SHADER_OUTPUT "${CMAKE_BINARY_DIR}/generated/shaders")
 file(MAKE_DIRECTORY "${CALIBRA_SHADER_OUTPUT}")
 set(CALIBRA_SHADER_HEADERS)
 foreach(shader IN ITEMS "encode_cs|cs_6_0" "decode_vs|vs_6_0" "decode_ps|ps_6_0" "decode_cs|cs_6_0" "motion_cs|cs_6_0"
-                        "layer_down_cs|cs_6_0" "layer_moments_cs|cs_6_0" "layer_solve_cs|cs_6_0" "layer_steady_cs|cs_6_0" "layer_compose_cs|cs_6_0"
+                        "layer_down_cs|cs_6_0" "layer_moments_cs|cs_6_0" "layer_solve_cs|cs_6_0" "layer_steady_cs|cs_6_0" "layer_compose_cs|cs_6_0" "layer_mask_cs|cs_6_0"
                         "look_pyramid_cs|cs_6_0" "look_sunlit_cs|cs_6_0" "look_protect_cs|cs_6_0" "look_shape_cs|cs_6_0" "look_flow_cs|cs_6_0" "resolve_cs|cs_6_0"
                         "meter_cs|cs_6_0" "faces_cs|cs_6_0" "hud_compose_ps|ps_6_0")
   string(REPLACE "|" ";" shader_parts "${shader}")
@@ -346,7 +346,8 @@ foreach(person_variant IN ITEMS
     "person_span_link_cs|61"
     "person_adapt_pick_cs|62"
     "person_adapt_enclose_cs|63"
-    "person_pick_view_cs|64")
+    "person_pick_view_cs|64"
+    "person_rr_depth_cs|65")
   string(REPLACE "|" ";" person_parts "${person_variant}")
   list(GET person_parts 0 person_name)
   list(GET person_parts 1 person_pass)
@@ -418,6 +419,7 @@ add_library(calibra_color STATIC
   src/color/vk_color_pipeline.cpp
   src/color/hud_composer_d3d12.cpp
   src/look/look_math.cpp
+  src/sources/person_depth_clone.cpp
   src/sources/person_mask.cpp
   src/sources/person_pick.cpp
   ${CALIBRA_SHADER_HEADERS})
@@ -473,8 +475,10 @@ add_library(calibra_addon_core STATIC
   src/addon/removal_latch.cpp
   src/addon/launchpad_link.cpp
   src/addon/nr_heartbeat.cpp
+  src/addon/rr_observer.cpp
   src/addon/dred.cpp)
-target_link_libraries(calibra_addon_core PUBLIC calibra_sources calibra_ui calibra_ngx_hooks calibra_state bcrypt)
+target_include_directories(calibra_addon_core SYSTEM PRIVATE "${CALIBRA_RESHADE_INCLUDE}")
+target_link_libraries(calibra_addon_core PUBLIC calibra_sources calibra_ui calibra_ngx_hooks calibra_state calibra_minhook_once bcrypt)
 # The Vulkan side's log and pending marker (nr::Log, addon::WriteLatchMarker) come from here in the 64-bit half.
 target_link_libraries(calibra_vk PUBLIC calibra_addon_core)
 target_sources(calibra_vk PRIVATE src/vk/nr_functions.cpp src/vk/nr_timeline.cpp src/vk/command_ring.cpp src/vk/present_relay_host.cpp src/addon/vk_dlss_context.cpp

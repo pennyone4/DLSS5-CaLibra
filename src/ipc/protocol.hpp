@@ -11,7 +11,7 @@
 
 namespace calibra::ipc {
 inline constexpr uint32_t MAGIC = 0x52424C43u;    // "CLBR"
-inline constexpr uint32_t PROTOCOL_VERSION = 15u;
+inline constexpr uint32_t PROTOCOL_VERSION = 16u;
 inline constexpr size_t TEXT_BYTES = 256u;
 inline constexpr size_t NETWORK_DIAGNOSTIC_BYTES = 4096u;
 inline constexpr size_t PATH_BYTES = 1024u;
@@ -175,6 +175,8 @@ struct Status {
   uint32_t frame_height = 0u;
   uint32_t legacy_runtime = 0u;
   uint32_t keep_faces_supported = 1u;  // ContextStatus::keep_faces_supported
+  uint32_t load_problem = 0u;          // nr::RuntimeLoadProblem
+  uint32_t load_os_error = 0u;         // Win32 GetLastError() for LoadLibraryW failures
   char session_message[TEXT_BYTES] = {};
   char blocked[TEXT_BYTES] = {};
   char output_problem[TEXT_BYTES] = {};
@@ -238,7 +240,7 @@ struct ControlBlock {
   LogRing log;
 };
 
-inline constexpr size_t CONTROL_BLOCK_BYTES = 60280u;  // includes the early-marker motion extent and Status::keep_faces_supported
+inline constexpr size_t CONTROL_BLOCK_BYTES = 60288u;
 static_assert(sizeof(ControlBlock) == CONTROL_BLOCK_BYTES, "the add-on and the helper disagree on the control block");
 static_assert(offsetof(ControlBlock, request) % 8u == 0u && offsetof(ControlBlock, reply) % 8u == 0u);
 // Both processes use the Interlocked*64 functions on it, which need 8 alignment on x86 too.

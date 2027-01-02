@@ -58,6 +58,8 @@ void SetTracking(bool on);
 [[nodiscard]] uint64_t TrackingEpoch();  // 0 while tracking is off
 // bind_pipeline, bind_descriptor_tables, push_constants, push_descriptors, execute_secondary_command_list.
 void RegisterTrackingEvents();
+// Direct helper for testing the execute_secondary_command_list cold-start path without ReShade registration.
+void HandleExecuteSecondaryCommandList(reshade::api::command_list* cmd_list, reshade::api::command_list* secondary);
 
 // One game list for an After-DLSS recording: native recording, ReShade replay, tokens on the list.
 class ReshadeDlssFrameHost final : public sources::DlssFrameHost {

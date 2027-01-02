@@ -4377,7 +4377,7 @@ void DrawSplitScreenOverlay(OverlayState* state, const Palette& palette, bool in
 }
 
 void DrawPersonPickOverlay(OverlayState* state, const Palette& palette, ImVec2 panel_min, ImVec2 panel_max,
-                           bool popup_or_modal_open) {
+                           bool popup_or_modal_open, sources::PersonDepthState depth, bool ray_reconstruction) {
   if (state == nullptr || !state->person_pick.active) return;
 
   const ImGuiIO& io = ImGui::GetIO();
@@ -4401,7 +4401,7 @@ void DrawPersonPickOverlay(OverlayState* state, const Palette& palette, ImVec2 p
        .left_released = ImGui::IsMouseReleased(ImGuiMouseButton_Left),
        .popup_or_modal_open = popup_or_modal_open}));
 
-  const std::string_view tip = vertical::PersonPickCursorTip(state->person_pick);
+  const std::string_view tip = vertical::PersonPickCursorTip(state->person_pick, depth, ray_reconstruction);
   if (tip.empty()) return;
   DrawOnForegroundOverlay("##calibra_person_pick_tip", [&](ImDrawList* dl) {
     const FontScope tip_font(13.f);

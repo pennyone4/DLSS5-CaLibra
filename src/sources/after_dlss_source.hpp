@@ -44,6 +44,7 @@ struct AfterDlssConfig {
   nr::Controls controls;
   WorkLayout layout;  // set by DeviceContext; empty = Full
   ChainPart part;
+  std::optional<PersonDepthCloneParams> rr_depth_clone;
 };
 
 // The region of DLSS's Output NR runs on: the Output subrect, or the whole Output

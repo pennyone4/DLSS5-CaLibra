@@ -24,6 +24,7 @@
 #include "sources/frame_capture.hpp"
 #include "sources/field_trace.hpp"
 #include "sources/look_plan.hpp"
+#include "sources/person_depth_clone.hpp"
 #include "sources/person_mask.hpp"
 #include "sources/person_pick.hpp"
 #include "sources/style_c_adapt.hpp"
@@ -85,6 +86,7 @@ struct PipelineResult {
   float motion_scale_x = 1.f;  // valid when motion_source == DIRECT: MV.Scale x MotionScale
   float motion_scale_y = 1.f;
   uint64_t token = 0u;  // split chain: a game-list recording's completion token (RecordOnGameList); 0 otherwise
+  bool rr_depth_cloned = false;  // true when PersonDepthClone replaced target.depth this recording
 };
 
 // The sizes one recording's set of intermediates is made for, in both pipelines: a set made for other sizes is made again.
@@ -177,9 +179,20 @@ class NrPipeline final : private nr::PassResolver {
   // Keep faces: the device loads the formats its recombination reads back (typed UAV loads, as the look stage needs).
   [[nodiscard]] bool KeepFacesSupported() const { return color_.SupportsUavLoads() && color_.FacesReady(); }
   [[nodiscard]] PersonPickFeedback PollPersonPick();
+  [[nodiscard]] PersonDepthState ObservedPersonDepth() const noexcept { return observed_person_depth_; }
+  [[nodiscard]] sources::PersonBuildStatus PersonBuildStatus() const noexcept {
+    return person_mask_requested_ && person_mask_ ? person_mask_->BuildStatus(person_mask_core_only_)
+                                                 : sources::PersonBuildStatus::IDLE;
+  }
   [[nodiscard]] PersonPickFeedback LastPersonPick() const noexcept {
     return person_pick_ ? person_pick_->Feedback() : PersonPickFeedback{};
   }
+  ID3D12Resource* RecordRrDepthClone(ID3D12GraphicsCommandList* list, const PersonDepthCloneParams& params);
+  void RetireRrDepthClone();
+  // Unit-test hook: overrides ProcessPersonTable() without modifying person_pick.cpp.
+  void SetPersonTableOverrideForTest(const PersonTable* table) noexcept { person_table_override_for_test_ = table; }
+  [[nodiscard]] PersonMask* PersonMaskForTest() noexcept { return person_mask_.get(); }
+  [[nodiscard]] PersonDepthClone* PersonDepthCloneForTest() noexcept { return person_depth_clone_.get(); }
 
  private:
   friend struct NrPipelineTestAccessor;
@@ -267,6 +280,7 @@ class NrPipeline final : private nr::PassResolver {
     Texture output;
     Texture prev_change;                                  // R16F at layer size (a1)
     Texture motion;
+    Texture control_mask;
     std::array<Texture, 4> moments;
     std::array<Texture, 3> coeff;
     std::array<LayerCoeffHistory, LATER_PASSES> history;  // per later layer (index - 1)
@@ -294,6 +308,8 @@ class NrPipeline final : private nr::PassResolver {
                 const nr::LayerEvalTarget& target, bool reset_history) override;
   bool EnsureLayerScale();
   bool EnsureLayerSurfaces(nr::Size size);
+  bool EnsureLayerMask();
+  void RetireLayerMask();
   bool EnsureLayerHistory(uint32_t layer_index);
   void NoteLayerFallback(std::string_view reason);
   // Keep faces: the twin and the atlas at `canvas`, made now unless held. False (logged once): Keep faces is skipped this recording.
@@ -503,11 +519,19 @@ class NrPipeline final : private nr::PassResolver {
   std::unique_ptr<color::LayerScale> layer_scale_;
   std::unique_ptr<PersonMask> person_mask_;
   std::unique_ptr<PersonPick> person_pick_;
+  std::unique_ptr<PersonDepthClone> person_depth_clone_;
+  const PersonTable* person_table_override_for_test_ = nullptr;
+  PersonDepthState observed_person_depth_ = PersonDepthState::UNKNOWN;
+  bool person_mask_requested_ = false;
+  bool person_mask_core_only_ = false;
   bool force_legacy_person_for_test_ = false;
   bool person_blocked_by_faces_logged_ = false;
   std::optional<uint64_t> last_person_capture_nonce_;
   bool layer_scale_init_failed_ = false;
   bool layer_motion_ready_ = false;
+  bool layer_mask_ready_ = false;
+  bool force_layer_mask_alloc_fail_ = false;
+  uint32_t layer_mask_dispatches_ = 0u;
   bool layer_failed_this_frame_ = false;
   bool force_layer_alloc_fail_ = false;
   bool force_no_uav_loads_ = false;
